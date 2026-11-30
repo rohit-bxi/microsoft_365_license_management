@@ -255,7 +255,7 @@ class M365IngramAccount(models.Model):
         if isinstance(errors, list) and errors:
             parts = []
             for err in errors:
-                detail = "; ".join("%s: %s" % (f.get('field'), f.get('message'))
+                detail = "; ".join(self._format_error_field(f)
                                    for f in err.get('fields') or [] if isinstance(f, dict))
                 text = err.get('message') or err.get('type') or ''
                 parts.append("%s (%s)" % (text, detail) if detail else text)
@@ -279,6 +279,21 @@ class M365IngramAccount(models.Model):
             return "HTTP %s: %s" % (resp.status_code, data.get('error_description')
                                     or data.get('error') or fault.get('faultstring') or '')
         return "HTTP %s: %s" % (resp.status_code, str(data)[:300])
+
+    @staticmethod
+    def _format_error_field(field):
+        """``field: message (value)`` of an Ingram error field. Ingram may leave the field
+        name empty (e.g. ``{"field": "", "message": "endUserInfo"}``) and put the reason
+        in the value or in other keys: none of them is dropped."""
+        text = ": ".join(str(field[key]) for key in ('field', 'message')
+                         if field.get(key) not in (None, ''))
+        extra = ", ".join("%s=%s" % (key, value) for key, value in field.items()
+                          if key not in ('field', 'message', 'value')
+                          and value not in (None, '', [], {}))
+        value = field.get('value')
+        extra = ", ".join(filter(None, (
+            "value: %s" % value if value not in (None, '', [], {}) else '', extra)))
+        return "%s (%s)" % (text, extra) if extra else text
 
     def _token_url(self):
         """OAuth token endpoint: at the root of the host, also for the sandbox, whose API
@@ -359,6 +374,10 @@ class M365IngramAccount(models.Model):
                 time.sleep(min(max(wait, 1), 30))
                 continue
             if resp.status_code >= 400 and resp.status_code not in expect:
+                # The whole answer, for what the message leaves out (e.g. the trace ID
+                # Ingram Micro support asks for)
+                _logger.warning("Ingram Micro refused %s %s: HTTP %s %s", method, path,
+                                resp.status_code, (resp.text or '')[:4000])
                 error = M365IngramNoProduct if NO_API_PRODUCT in resp.text else M365IngramError
                 raise error(self._format_error(resp), resp.status_code)
             try:

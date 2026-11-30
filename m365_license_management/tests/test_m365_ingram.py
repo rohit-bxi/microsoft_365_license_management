@@ -149,6 +149,21 @@ class TestM365Ingram(IngramCommon):
                 M365IngramError, r'HTTP 400: Input passed is not in right format. '
                                  r'\(IM-CountryCode: The countryCode field is required.\)'):
             self.account._im_request('GET', '/resellers/v6/catalog')
+        # No field name: the reason may only be in the value or in other keys
+        bad = http_response(400, {'errors': [{
+            'traceid': 'abc', 'message': 'Invalid Request Object',
+            'fields': [{'field': '', 'message': 'endUserInfo',
+                        'value': 'Email domain not allowed', 'code': 'E12'},
+                       {'field': 'lines[0].quantity', 'message': 'Too high', 'value': ''}],
+        }]})
+        with patch(HTTP_CALL, return_value=bad), self.assertRaisesRegex(
+                M365IngramError, r'^HTTP 400: Invalid Request Object \(endUserInfo '
+                                 r'\(value: Email domain not allowed, code=E12\); '
+                                 r'lines\[0\]\.quantity: Too high\)$'), \
+                self.assertLogs('odoo.addons.m365_license_management.models.'
+                                'm365_ingram_account', 'WARNING') as logs:
+            self.account._im_request('POST', ORDERS, json_body={})
+        self.assertIn('"traceid": "abc"', logs.output[0])
         with patch(HTTP_CALL, side_effect=requests.ConnectionError('down')), \
                 self.assertRaises(M365IngramTimeout):
             self.account._im_request('POST', ORDERS)
