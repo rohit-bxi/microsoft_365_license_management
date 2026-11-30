@@ -497,6 +497,7 @@ class M365IngramOrder(models.Model):
         """Send the order to Ingram Micro. Failures are stored, never raised."""
         self.ensure_one()
         account = self.account_id
+        not_searched = False
         try:
             if self.send_attempted:
                 # The last call got no answer: the order may exist at Ingram Micro
@@ -504,12 +505,11 @@ class M365IngramOrder(models.Model):
                     found = self._find_at_ingram()
                 except M365IngramNoProduct as exc:
                     # The app cannot search the orders: without this, Retry would fail
-                    # forever. Sent again: Ingram Micro refuses a PO number twice.
+                    # forever. Sent again: Ingram Micro refuses a PO number twice. Noted
+                    # only when the order is really sent (not when it fails before)
                     found = []
-                    self.message_post(body=Markup("<p>%s</p>") % escape(_(
-                        "Ingram Micro could not be searched for %(po)s (%(error)s). Sent "
-                        "again: Ingram Micro refuses a PO number it already received.",
-                        po=self.name, error=exc)))
+                    not_searched = True
+                    _logger.info("License order %s not looked up: %s", self.name, exc)
                 if found:
                     self._apply_found(found, _("found at Ingram Micro"))
                     return True
@@ -529,6 +529,11 @@ class M365IngramOrder(models.Model):
             self.write({'state': 'failed', 'error_message': str(exc)})
             self._log('failed', str(exc))
             return False
+        if not_searched:
+            self.message_post(body=Markup("<p>%s</p>") % escape(_(
+                "%s could not be looked for at Ingram Micro: the app of the Ingram Micro "
+                "account has no API product for the order search. Sent again: Ingram Micro "
+                "refuses a PO number it already received.", self.name)))
         for line in self.line_ids:
             line._set_baseline()
         # Saved before the call: a retry after no answer looks for the order first

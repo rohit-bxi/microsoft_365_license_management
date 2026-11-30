@@ -471,11 +471,23 @@ class TestM365Ingram(IngramCommon):
                                          'of this Client ID has no API product', 401)
         fake = FakeIngram({('GET', SEARCH): no_product,
                            ('POST', ORDERS): {'confirmationNumber': 'CNF-3'}})
+        # The order fails before it is sent (UAT: tier1_mpn missing): no "Sent again" note
+        self.plan.ingram_part_number = False
+        with patch(IM_PATH, side_effect=fake):
+            third.with_user(self.admin).action_retry()
+        self.plan.ingram_part_number = 'MS-E3-M'
+        self.assertEqual(third.state, 'failed')
+        self.assertIn('no part number', third.error_message)
+        self.assertFalse(fake.bodies('POST', ORDERS))
+        self.assertFalse(any('could not be looked for' in (m.body or '')
+                             for m in third.message_ids))
         with patch(IM_PATH, side_effect=fake):
             third.with_user(self.admin).action_retry()
         self.assertEqual(third.state, 'sent')
         self.assertEqual(len(fake.bodies('POST', ORDERS)), 1)
-        self.assertTrue(any('could not be searched' in (m.body or '') for m in third.message_ids))
+        notes = [m.body for m in third.message_ids if 'could not be looked for' in (m.body or '')]
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn('Test Connection', notes[0])  # short: not the whole setup advice
         # The order call itself refused by the gateway: not received, cancel allowed
         fourth = self._submitted()
         with patch(IM_PATH, side_effect=FakeIngram({('POST', ORDERS): no_product})):
