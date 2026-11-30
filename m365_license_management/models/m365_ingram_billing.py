@@ -20,7 +20,7 @@ from datetime import date, timedelta
 from odoo import _, api, fields, models
 from odoo.tools import config
 
-from .m365_ingram_account import M365IngramError
+from .m365_ingram_account import M365IngramError, M365IngramNoProduct
 
 _logger = logging.getLogger(__name__)
 
@@ -337,14 +337,24 @@ class M365IngramAccountBilling(models.Model):
     def _cron_sync_billing(self):
         """Daily: invoices and renewals of every connected account."""
         for account in self.search([('state', '=', 'connected')]):
-            errors = []
+            errors, not_approved = [], []
             for label, method in ((_("Invoices"), account._sync_invoices),
                                   (_("Renewals"), account._sync_renewals)):
                 try:
                     method()
+                except M365IngramNoProduct as exc:
+                    # The app is not approved for the API product: one short line, not
+                    # the setup advice of the gateway error (the credentials are fine)
+                    _logger.warning("Ingram Micro account %s: %s", account.id, exc)
+                    not_approved.append(label)
                 except M365IngramError as exc:
                     _logger.warning("Ingram Micro account %s: %s", account.id, exc)
                     errors.append("%s: %s" % (label, exc))
+            if not_approved:
+                errors.insert(0, _(
+                    "%s: not read, the app of this account is not approved for these API "
+                    "products. Ask Ingram Micro to add them to the app in the developer "
+                    "portal. License orders do not need them.", ", ".join(not_approved)))
             # Shown on the account: else only the server log tells it never works
             account.billing_error = "\n".join(errors) or False
             if not config['test_enable']:

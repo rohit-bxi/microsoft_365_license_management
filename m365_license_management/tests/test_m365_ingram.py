@@ -909,7 +909,23 @@ class TestM365IngramGaps(IngramCommon):
         with patch(IM_PATH, side_effect=fake):
             self.env['m365.ingram.account']._cron_sync_billing()
         self.assertEqual(self.account.billing_error,
-                         'Invoices: HTTP 401: no API product for /resellers/v6/invoices')
+                         'Invoices: not read, the app of this account is not approved for '
+                         'these API products. Ask Ingram Micro to add them to the app in the '
+                         'developer portal. License orders do not need them.')
+        # Both refused (UAT): one line naming both; another error keeps its own line
+        fake.routes[('POST', '/resellers/v6/renewals/search')] = M365IngramNoProduct(
+            'HTTP 401: no API product for /resellers/v6/renewals/search', 401)
+        with patch(IM_PATH, side_effect=fake):
+            self.env['m365.ingram.account']._cron_sync_billing()
+        self.assertTrue(self.account.billing_error.startswith('Invoices, Renewals: not read'))
+        self.assertEqual(len(self.account.billing_error.splitlines()), 1)
+        fake.routes[('POST', '/resellers/v6/renewals/search')] = M365IngramError(
+            'HTTP 500: Internal error', 500)
+        with patch(IM_PATH, side_effect=fake):
+            self.env['m365.ingram.account']._cron_sync_billing()
+        self.assertEqual(self.account.billing_error.splitlines()[1],
+                         'Renewals: HTTP 500: Internal error')
+        fake.routes.pop(('POST', '/resellers/v6/renewals/search'))
         fake.routes[('GET', '/resellers/v6/invoices')] = search
         with patch(IM_PATH, side_effect=fake):
             self.env['m365.ingram.account']._cron_sync_billing()
