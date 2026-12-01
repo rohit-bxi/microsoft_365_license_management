@@ -1250,3 +1250,21 @@ class TestM365IngramGaps(IngramCommon):
         refused = M365IngramError('HTTP 400: Invalid Request Object', 400)
         with self.assertRaises(pg_errors.SerializationFailure):
             self._send_refused_once(refused, refusals=3)
+
+    def test_order_waits_longer(self):
+        """Ingram Micro took up to 82 s to answer an order (UAT, Dec 2026): the order call
+        waits 180 s, the other calls 90 s."""
+        token = http_response(200, {'access_token': 'im-tok', 'expires_in': '3600'})
+        timeouts = {}
+
+        def call(method, url, **kwargs):
+            timeouts[url.split('/resellers/')[-1]] = kwargs['timeout']
+            return http_response(200, {'confirmationNumber': 'C-T'}
+                                 if url.endswith('/v7/orders') else {})
+
+        order = self._submitted()
+        with patch(TOKEN_GET, return_value=token), patch(HTTP_CALL, side_effect=call):
+            order.with_user(self.admin).action_approve()
+        self.assertEqual((order.state, order.confirmation_number), ('sent', 'C-T'))
+        self.assertEqual(timeouts['v7/orders'], 180)
+        self.assertEqual(timeouts['v7/vendorrequiredinfo'], 90)

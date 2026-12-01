@@ -62,6 +62,9 @@ LINES_MAX = 999               # customerLineNumber: 3 characters
 END_USER_LIMITS = {'companyName': 40, 'addressLine1': 70, 'addressLine2': 70, 'city': 25,
                    'state': 3, 'postalCode': 10, 'countryCode': 10}
 SAVE_ATTEMPTS = 3  # answer of Ingram Micro refused by PostgreSQL: saved again
+# Seconds to wait for Ingram Micro to answer an order (UAT, Dec 2026: up to 82 s). No
+# answer leaves the order unknown, and the app may not be able to search for it
+ORDER_TIMEOUT = 180
 DETAILS_PATH = '/resellers/v6.1/orders/%s'
 DETAILS_FOR = timedelta(days=7)  # details read after the confirmation, until subscribed
 # Field of an order line: keys of the subscription in the order details ("subcription" as
@@ -664,8 +667,8 @@ class M365IngramOrder(models.Model):
                     'attempt_date': fields.Datetime.now()})
         self._commit()
         try:
-            _status, data = account._im_request('POST', '/resellers/v7/orders',
-                                                json_body=body)
+            _status, data = account.with_context(ingram_timeout=ORDER_TIMEOUT)._im_request(
+                'POST', '/resellers/v7/orders', json_body=body)
         except M365IngramTimeout as exc:
             message = _("%s Retry looks for the order at Ingram Micro first, so that it is "
                         "not ordered twice.", exc)

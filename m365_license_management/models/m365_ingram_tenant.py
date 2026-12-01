@@ -41,7 +41,7 @@ from datetime import date, datetime, timedelta, timezone
 import requests
 
 from odoo import Command, _, api, fields, models
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, ValidationError
 
 from .m365_ingram_account import M365IngramError
 from .m365_tenant import M365GraphError
@@ -78,7 +78,26 @@ class M365IngramAccountTenant(models.Model):
     mpn_id = fields.Char(
         string="Microsoft Partner ID (MPN)", tracking=True,
         help="Your Microsoft Partner ID, sent as tier1_mpn (Microsoft Partner Number) in "
-             "the orders: Ingram Micro requires it for the Microsoft subscriptions.")
+             "the orders: Ingram Micro requires it for the Microsoft subscriptions. A "
+             "number, e.g. 6975458.")
+
+    def _mpn_error(self):
+        """The Microsoft Partner ID is a number: anything else (UAT, Dec 2026: the part
+        number CFQ7TTC0LH18:0001 of a plan) is refused by Microsoft. :return: error or ''"""
+        self.ensure_one()
+        mpn = (self.mpn_id or '').strip()
+        if not mpn or mpn.isdigit():
+            return ''
+        return _("The Microsoft Partner ID (MPN) of Ingram Micro account %(account)s is "
+                 "%(mpn)s: a Microsoft Partner ID is a number, e.g. 6975458 (not the part "
+                 "number of a plan). Correct it on the account.", account=self.name, mpn=mpn)
+
+    @api.constrains('mpn_id')
+    def _check_mpn_id(self):
+        for rec in self:
+            error = rec._mpn_error()
+            if error:
+                raise ValidationError(error)
 
     def _vendor_required_info(self, plans):
         """Fields Microsoft requires to order the plans.
@@ -209,6 +228,9 @@ class M365IngramOrderTenant(models.Model):
     def _vendor_info_values(self):
         values = (self._tenant_creation_values() if self.create_tenant
                   else self._tenant_existing_values())
+        error = self.account_id._mpn_error()  # saved before it was checked
+        if error:
+            raise M365IngramError(error)
         mpn = (self.account_id.mpn_id or '').strip()
         if mpn:  # else the value Ingram Micro gives, if any
             values[TIER1_MPN] = mpn
@@ -364,6 +386,12 @@ class M365IngramOrderTenant(models.Model):
                 "Ingram Micro requires tier1_mpn (Microsoft Partner Number): enter your "
                 "Microsoft Partner ID (MPN) on Ingram Micro account %s.",
                 self.account_id.name))
+        if 'customer_tax_id' in missing and self.create_tenant:
+            tenant = self.tenant_id
+            raise M365IngramError(_(
+                "%s is required (e.g. the GSTIN in India), on the tenant or as Tax ID of its "
+                "customer: Ingram Micro sends it to Microsoft to create the tenant.",
+                tenant._fields['organization_registration_number'].string))
         # With what Ingram Micro says of the field: description; hint
         texts = {name: "; ".join(filter(None, (labels.get(name), hints.get(name))))
                  for name in set(missing)}
@@ -498,11 +526,8 @@ class M365TenantIngramCreation(models.Model):
         if not self._mca_recorded():
             errors.append(_("Record who accepted the Microsoft Customer Agreement, and when: "
                             "Ingram Micro sends it to Microsoft to create the tenant."))
-        if not self._ingram_tax_id():
-            errors.append(_("%s is required (e.g. the GSTIN in India), on the tenant or as Tax "
-                            "ID of its customer: Ingram Micro sends it to Microsoft to create "
-                            "the tenant.",
-                            self._fields['organization_registration_number'].string))
+        # The Tax ID is checked with the fields Ingram Micro requires (customer_tax_id, e.g.
+        # in India; not in the US)
         order = self._ingram_creation_order()
         if not order:
             if not (self.requested_subscriptions or '').strip():

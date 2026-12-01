@@ -6,7 +6,7 @@ from unittest.mock import patch
 import requests
 
 from odoo import fields
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, ValidationError
 from odoo.tests import tagged
 
 from ..models.m365_ingram_account import M365IngramAuthError, M365IngramError
@@ -164,12 +164,18 @@ class TestM365IngramTenant(IngramCommon):
         self.assertIn('State / Region is required', error)  # India has states
         self.assertIn('Microsoft Customer Agreement', error)
         self.assertIn('Plan "Unknown Plan" not found', error)
-        self.assertIn('Customer Tax ID is required', error)
         self.assertFalse(lookup.called)
 
+        # The Tax ID: Ingram Micro requires customer_tax_id for India
         self.new.write({'mca_accepted': True, 'address_state': 'KA',
-                        'organization_registration_number': '29AAACF1234A1Z5',
-                        'requested_subscriptions': 'Microsoft 365 E3 (NCE COM MTH) = 5',
+                        'requested_subscriptions': 'Microsoft 365 E3 (NCE COM MTH) = 5'})
+        lookup = self._check()
+        self.assertEqual(self.new.provision_state, 'draft')
+        self.assertIn('Customer Tax ID is required (e.g. the GSTIN in India)',
+                      self.new.provision_error)
+        self.assertFalse(lookup.called)
+
+        self.new.write({'organization_registration_number': '29AAACF1234A1Z5',
                         'domain': 'fabrikam-international-holdings-ltd'})
         self._check()
         self.assertIn('27 characters at most', self.new.provision_error)
@@ -436,6 +442,37 @@ class TestM365IngramTenant(IngramCommon):
         values = attributes(fake.bodies('POST', ORDERS)[0])
         self.assertEqual((values['agreement_date'], values['customer_po_ref']),
                          ('2026/11/10', 'PO-77'))
+
+    def test_tax_id_only_when_required(self):
+        """No Tax ID needed when Ingram Micro does not ask for customer_tax_id (US plans,
+        sandbox Dec 2026): Check was refusing such a tenant."""
+        info = copy.deepcopy(REQUIRED_INFO)
+        new_fields = info[0]['vriAdditionalAttributes'][0]['additionalAttributes'][1][
+            'choices'][0]['choices']
+        new_fields[:] = [a for a in new_fields if a['attributeName'] != 'customer_tax_id']
+        fake = self._fake()
+        fake.routes[('POST', VRI)] = info
+        self.new.organization_registration_number = False
+        self._check(fake=fake)
+        self.assertEqual((self.new.provision_state, self.new.provision_error), ('ready', False))
+        self._create(fake)
+        self.assertNotIn('customer_tax_id', attributes(fake.bodies('POST', ORDERS)[0]))
+
+    def test_mpn_must_be_a_number(self):
+        """The Microsoft Partner ID is a number: a part number (UAT: CFQ7TTC0LH18:0001) is
+        refused on the account, and one saved before is reported by Check."""
+        with self.assertRaises(ValidationError):
+            self.account.mpn_id = 'CFQ7TTC0LH18:0001'
+        self.account.mpn_id = ' 6975458 '
+        self.env.flush_all()
+        self.env.cr.execute("UPDATE m365_ingram_account SET mpn_id = %s WHERE id = %s",
+                            ['CFQ7TTC0LH18:0001', self.account.id])
+        self.account.invalidate_recordset(['mpn_id'])
+        fake = self._fake()
+        self._check(fake=fake)
+        self.assertEqual(self.new.provision_state, 'draft')
+        self.assertIn('a Microsoft Partner ID is a number', self.new.provision_error)
+        self.assertFalse(fake.bodies('POST', ORDERS))
 
     def test_phone_for_microsoft(self):
         """effective_phonenumber: the national number, digits only (Microsoft refused

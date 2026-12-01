@@ -351,6 +351,7 @@ class M365IngramAccount(models.Model):
         """Call the Ingram Micro API.
 
         :param expect: error statuses returned instead of raised
+        Context ``ingram_timeout``: seconds to wait for the answer (90 by default)
         :return: (HTTP status, JSON body or ``{}``)
         :raise M365IngramTimeout: no answer: the call may have been executed
         """
@@ -370,7 +371,8 @@ class M365IngramAccount(models.Model):
             }
             try:
                 resp = requests.request(method, url, headers=headers, params=params,
-                                        json=json_body, timeout=90)
+                                        json=json_body,
+                                        timeout=self.env.context.get('ingram_timeout') or 90)
             except requests.RequestException as exc:
                 raise M365IngramTimeout(_("Ingram Micro did not answer: %s", exc)) from None
             if resp.status_code == 401 and not refreshed and NO_API_PRODUCT not in resp.text:
