@@ -89,6 +89,17 @@
         <field name="active" eval="True"/>
     </record>
 
+    <record id="ir_cron_m365_ingram_details" model="ir.cron">
+        <field name="name">Microsoft 365: Read License Order Details</field>
+        <field name="model_id" ref="model_m365_ingram_order"/>
+        <field name="state">code</field>
+        <field name="code">model._cron_read_details()</field>
+        <field name="user_id" ref="base.user_root"/>
+        <field name="interval_number">6</field>
+        <field name="interval_type">hours</field>
+        <field name="active" eval="True"/>
+    </record>
+
     <record id="ir_cron_m365_ingram_billing" model="ir.cron">
         <field name="name">Microsoft 365: Synchronise Ingram Micro Invoices and Renewals</field>
         <field name="model_id" ref="model_m365_ingram_account"/>

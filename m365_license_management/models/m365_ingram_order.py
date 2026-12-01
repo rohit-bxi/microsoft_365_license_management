@@ -17,7 +17,11 @@
 * Ingram Micro creates orders in the background and calls the webhook
   ``/m365/ingram/webhook/<account>`` (signed ``x-hub-signature``) with the result.
 * Delivered: the inventory of the tenant shows the ordered quantity more than when the
-  order was sent (Ingram Micro does not return the subscriptions yet).
+  order was sent.
+* Details (``GET /resellers/v6.1/orders/{number}``): the status of the lines and their
+  subscription (ID, term, dates), read with *Read from Ingram Micro* and every 6 hours
+  for 7 days after the confirmation, until each line has its subscription. Ingram Micro
+  documents the subscriptions as "unavailable at the moment": they are kept once given.
 """
 import base64
 import hashlib
@@ -34,6 +38,7 @@ from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tools import config
 
+from .customer_customer import INGRAM_END_USER_ID_MAX
 from .m365_ingram_account import (M365IngramAuthError, M365IngramError, M365IngramNoProduct,
                                   M365IngramTimeout)
 from .m365_tenant import M365GraphError
@@ -54,6 +59,18 @@ END_CUSTOMER_REF_MAX = 18     # endCustomerOrderNumber
 LINES_MAX = 999               # customerLineNumber: 3 characters
 END_USER_LIMITS = {'companyName': 40, 'addressLine1': 70, 'addressLine2': 70, 'city': 25,
                    'state': 3, 'postalCode': 10, 'countryCode': 10}
+DETAILS_PATH = '/resellers/v6.1/orders/%s'
+DETAILS_FOR = timedelta(days=7)  # details read after the confirmation, until subscribed
+# Field of an order line: keys of the subscription in the order details ("subcription" as
+# spelled in the specification)
+SUBSCRIPTION_KEYS = {
+    'ingram_subscription_id': ('subscriptionId',),
+    'subscription_term': ('subscriptionTerm',),
+    'renewal_term': ('renewalTerm',),
+    'billing_model': ('billingModel',),
+    'subscription_start': ('subscriptionStartDate', 'subcriptionStartDate'),
+    'subscription_end': ('subscriptionEndDate', 'subcriptionEndDate'),
+}
 
 
 class M365IngramOrder(models.Model):
@@ -100,6 +117,9 @@ class M365IngramOrder(models.Model):
     confirmation_number = fields.Char(string="Confirmation Number", readonly=True, copy=False)
     ingram_order_numbers = fields.Char(string="Ingram Order Number(s)", readonly=True,
                                        copy=False)
+    ingram_status = fields.Char(string="Ingram Micro Status", readonly=True, copy=False,
+                                help="Status of the order(s) in the details of Ingram Micro.")
+    details_date = fields.Datetime(string="Details Read On", readonly=True, copy=False)
     sent_date = fields.Datetime(string="Sent On", readonly=True, copy=False)
     confirmed_date = fields.Datetime(string="Confirmed On", readonly=True, copy=False)
     delivered_date = fields.Datetime(string="Delivered On", readonly=True, copy=False)
@@ -209,6 +229,9 @@ class M365IngramOrder(models.Model):
             raise UserError(_(
                 "Record first who accepted the Microsoft Customer Agreement for tenant %s, "
                 "and when (Purchasing tab of the tenant).", tenant.name))
+        error = self._end_user_id_error()
+        if error:
+            raise UserError(error)
         for line in self.line_ids:
             plan = line.plan_id
             if plan.account_id != self.account_id:
@@ -292,11 +315,14 @@ class M365IngramOrder(models.Model):
                     'name': self.env['ir.sequence'].next_by_code('m365.ingram.order')
                     or _('New'),
                     'confirmation_number': False, 'ingram_order_numbers': False,
-                    'sent_date': False, 'confirmed_date': False, 'attempt_date': False,
+                    'ingram_status': False, 'details_date': False, 'sent_date': False, 'confirmed_date': False, 'attempt_date': False,
                     'send_attempted': False, 'delivery_alert_sent': False,
                     'followup_alert_sent': False,
                 })
-                rec.line_ids.write({'baseline_units': 0, 'delivered': False})
+                rec.line_ids.write(dict({'baseline_units': 0, 'delivered': False,
+                                         'ingram_line_status': False,
+                                         'quantity_confirmed': 0},
+                                        **dict.fromkeys(SUBSCRIPTION_KEYS, False)))
                 rec.message_post(body=_("New PO number %s: the previous one was used at "
                                         "Ingram Micro.", vals['name']))
             rec.write(vals)
@@ -407,11 +433,28 @@ class M365IngramOrder(models.Model):
             ('code', '=ilike', text)], limit=1) if country else False
         return state.code if state and len(state.code) <= 3 else ''
 
+    def _end_user_id_customer(self):
+        """Customer whose Ingram Micro End User ID is sent: the tenant customer, else its
+        company."""
+        customer = self.tenant_id.tenant_customer_id
+        if (customer.ingram_end_user_id or '').strip():
+            return customer
+        return customer.parent_id
+
     def _end_user_id(self):
         """ID of the end user in Ingram Micro: of the customer, else of its company."""
-        customer = self.tenant_id.tenant_customer_id
-        return ((customer.ingram_end_user_id or '').strip()
-                or (customer.parent_id.ingram_end_user_id or '').strip())
+        return (self._end_user_id_customer().ingram_end_user_id or '').strip()
+
+    def _end_user_id_error(self):
+        """The Ingram Micro End User ID is longer than Ingram Micro accepts (saved before
+        the limit was checked): the order would be refused. :return: the error or ''"""
+        end_user_id = self._end_user_id()
+        if len(end_user_id) <= INGRAM_END_USER_ID_MAX:
+            return ''
+        return _("The Ingram Micro End User ID %(id)s of customer %(customer)s has %(count)s "
+                 "characters: Ingram Micro accepts %(max)s at most. Correct it on the "
+                 "customer.", id=end_user_id, customer=self._end_user_id_customer().name,
+                 count=len(end_user_id), max=INGRAM_END_USER_ID_MAX)
 
     def _end_user_info(self):
         tenant = self.tenant_id
@@ -806,6 +849,114 @@ class M365IngramOrder(models.Model):
             orders.filtered(lambda o: o.tenant_id == tenant)._check_delivery()
             self._commit()
 
+    # ------------------------------------------------------------------
+    # Details
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _detail_line(item, lines):
+        """Line of the order a line of the order details is about: by the
+        customerLineNumber sent (its position; Ingram Micro may pad it: 001), else by part
+        number."""
+        def parts_of(line):
+            return {(p or '').strip().upper() for p in (
+                line.plan_id.ingram_part_number, line.plan_id.vendor_part_number)} - {''}
+
+        parts = {str(item.get(key) or '').strip().upper()
+                 for key in ('ingramPartNumber', 'vendorPartNumber')} - {''}
+        try:
+            index = int(str(item.get('customerLineNumber') or '').strip()) - 1
+        except ValueError:
+            index = -1
+        if 0 <= index < len(lines):
+            known = parts_of(lines[index])
+            if not (parts and known) or parts & known:
+                return lines[index]
+        if not parts:
+            return None
+        return next((line for line in lines if parts & parts_of(line)), None)
+
+    def _read_details(self):
+        """Details of the Ingram Micro order(s): the status of the lines and their
+        subscription, when Ingram Micro gives them.
+
+        :return: the subscription IDs Ingram Micro gave for the first time
+        :raise M365IngramError: the details could not be read
+        """
+        self.ensure_one()
+        statuses, items = [], []
+        for number in [n for n in (self.ingram_order_numbers or '').split(', ') if n]:
+            _status, data = self.account_id._im_request(
+                'GET', DETAILS_PATH % urllib.parse.quote(number, safe=''))
+            if not isinstance(data, dict):
+                continue
+            status = str(data.get('orderStatus') or '').strip()
+            if status and status not in statuses:
+                statuses.append(status)
+            items += [item for item in data.get('lines') or [] if isinstance(item, dict)]
+        lines = list(self.line_ids)  # in the order of the customerLineNumber sent
+        new_ids = []
+        for item in items:
+            line = self._detail_line(item, lines)
+            if not line:
+                continue
+            vals = line._detail_values(item)
+            subscription = vals.get('ingram_subscription_id')
+            if subscription and subscription != line.ingram_subscription_id:
+                new_ids.append(subscription)
+            line.write(vals)
+        self.write({'ingram_status': ", ".join(statuses) or self.ingram_status,
+                    'details_date': fields.Datetime.now()})
+        if new_ids:
+            message = _("Ingram Micro subscription(s): %s.", ", ".join(new_ids))
+            self.message_post(body=Markup("<p>%s</p>") % escape(message))
+            self._log('info', message)
+        return new_ids
+
+    def action_read_details(self):
+        """Read the order at Ingram Micro: status of its lines and their subscriptions."""
+        self._check_admin()
+        self.ensure_one()
+        Tenant = self.env['m365.tenant']
+        if not self.ingram_order_numbers:
+            raise UserError(_("Ingram Micro has not given the order number of %s yet: wait "
+                              "for its confirmation.", self.name))
+        try:
+            self._read_details()
+        except M365IngramError as exc:
+            return Tenant._notify(_("The details of %(order)s were not read: %(error)s",
+                                    order=self.name, error=exc), 'danger')
+        status = self.ingram_status or '-'
+        if all(self.line_ids.mapped('ingram_subscription_id')):
+            return Tenant._notify(_(
+                "%(order)s: %(status)s. Subscription(s): %(ids)s.", order=self.name,
+                status=status, ids=", ".join(self.line_ids.mapped('ingram_subscription_id'))))
+        return Tenant._notify(_(
+            "%(order)s: %(status)s. Ingram Micro gives no subscription yet for some lines "
+            "(read again every 6 hours for 7 days after the confirmation).",
+            order=self.name, status=status), 'info')
+
+    @api.model
+    def _cron_read_details(self):
+        """Details of the orders Ingram Micro confirmed in the last 7 days whose lines miss
+        their subscription."""
+        orders = self.search([
+            ('state', 'in', ('confirmed', 'delivered')), ('ingram_order_numbers', '!=', False),
+            ('confirmed_date', '>=', fields.Datetime.now() - DETAILS_FOR),
+        ], order='id').filtered(
+            lambda o: not all(o.line_ids.mapped('ingram_subscription_id')))
+        refused = set()  # accounts whose app has no API product for the order details
+        for order in orders:
+            if order.account_id.id in refused:
+                continue
+            try:
+                order._read_details()
+            except M365IngramNoProduct as exc:
+                refused.add(order.account_id.id)
+                _logger.info("Details of license order %s not read: %s", order.name, exc)
+            except M365IngramError as exc:
+                _logger.info("Details of license order %s not read: %s", order.name, exc)
+            self._commit()
+
 
 class M365IngramOrderLine(models.Model):
     _name = 'm365.ingram.order.line'
@@ -836,6 +987,16 @@ class M365IngramOrderLine(models.Model):
         help="Licenses of every SKU of the tenant when the order was sent, for a plan "
              "without catalogue product (JSON).")
     delivered = fields.Boolean(readonly=True, copy=False)
+    # From the order details of Ingram Micro
+    ingram_line_status = fields.Char(string="Ingram Micro Status", readonly=True, copy=False)
+    quantity_confirmed = fields.Integer(string="Confirmed Quantity", readonly=True, copy=False)
+    ingram_subscription_id = fields.Char(string="Subscription ID", readonly=True, copy=False,
+                                         index=True)
+    subscription_term = fields.Char(string="Subscription Term", readonly=True, copy=False)
+    renewal_term = fields.Char(string="Renewal Term", readonly=True, copy=False)
+    billing_model = fields.Char(string="Billing Model", readonly=True, copy=False)
+    subscription_start = fields.Date(string="Subscription Start", readonly=True, copy=False)
+    subscription_end = fields.Date(string="Subscription End", readonly=True, copy=False)
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -891,6 +1052,45 @@ class M365IngramOrderLine(models.Model):
                                          "delivered in the tenant.", plan=self.plan_id.name,
                                          product=sku.product_id.name))
         return True
+
+    @staticmethod
+    def _detail_date(value):
+        """Date of the order details (2026-11-10, or a timestamp starting with it)."""
+        try:
+            return fields.Date.to_date(str(value).strip()[:10])
+        except (TypeError, ValueError):
+            return False
+
+    def _detail_values(self, item):
+        """Values of the line from a line of the order details; a value Ingram Micro
+        leaves out is kept."""
+        vals = {}
+        status = str(item.get('lineStatus') or '').strip()
+        if status:
+            vals['ingram_line_status'] = status
+        try:
+            if item.get('quantityConfirmed') not in (None, ''):
+                vals['quantity_confirmed'] = int(item['quantityConfirmed'])
+        except (TypeError, ValueError):
+            pass
+        contract = item.get('serviceContractInfo')
+        subscription = contract.get('subscriptions') if isinstance(contract, dict) else None
+        if isinstance(subscription, list):  # one object in the specification
+            subscription = next((s for s in subscription if isinstance(s, dict)), None)
+        if not isinstance(subscription, dict):
+            return vals
+        for field, keys in SUBSCRIPTION_KEYS.items():
+            value = next((subscription[key] for key in keys
+                          if str(subscription.get(key) or '').strip()), None)
+            if value is None:
+                continue
+            if field in ('subscription_start', 'subscription_end'):
+                value = self._detail_date(value)
+                if value:
+                    vals[field] = value
+            else:
+                vals[field] = str(value).strip()
+        return vals
 
     _quantity_positive = models.Constraint('CHECK(quantity > 0)',
                                            'The quantity must be positive.')

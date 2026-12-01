@@ -317,6 +317,9 @@
                             string="Cancel at Ingram Micro"
                             invisible="state not in ('sent', 'confirmed') or not is_admin"
                             confirm="Cancel this order at Ingram Micro? Only an order not yet released to the warehouse can be cancelled."/>
+                    <button name="action_read_details" type="object"
+                            string="Read from Ingram Micro"
+                            invisible="state not in ('sent', 'confirmed', 'delivered') or not ingram_order_numbers or not is_admin"/>
                     <button name="action_cancel" type="object" string="Cancel"
                             invisible="state not in ('draft', 'submitted', 'failed') or send_attempted"/>
                     <button name="action_reset_draft" type="object" string="Reset to Draft"
@@ -368,6 +371,8 @@
                             <field name="approver_id"/>
                             <field name="confirmation_number" invisible="not confirmation_number"/>
                             <field name="ingram_order_numbers" invisible="not ingram_order_numbers"/>
+                            <field name="ingram_status" invisible="not ingram_status"/>
+                            <field name="details_date" invisible="not details_date"/>
                             <field name="attempt_date" invisible="not attempt_date"/>
                             <field name="sent_date" invisible="not sent_date"/>
                             <field name="confirmed_date" invisible="not confirmed_date"/>
@@ -386,6 +391,14 @@
                             <field name="subtotal" sum="Total"/>
                             <field name="baseline_units" optional="hide"/>
                             <field name="delivered" optional="hide"/>
+                            <field name="ingram_line_status" optional="show"/>
+                            <field name="quantity_confirmed" optional="hide"/>
+                            <field name="ingram_subscription_id" optional="show"/>
+                            <field name="subscription_term" optional="hide"/>
+                            <field name="renewal_term" optional="hide"/>
+                            <field name="billing_model" optional="hide"/>
+                            <field name="subscription_start" optional="hide"/>
+                            <field name="subscription_end" optional="show"/>
                         </list>
                     </field>
                     <group>

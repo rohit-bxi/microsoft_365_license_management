@@ -10,6 +10,9 @@ from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import email_normalize
 
+# endUserId of the order lines: 10 characters at most (Ingram Micro specification)
+INGRAM_END_USER_ID_MAX = 10
+
 
 def _lang_get(self):
     return self.env['res.lang'].get_installed()
@@ -101,6 +104,16 @@ class CustomerCustomer(models.Model):
             if rec.email and not email_normalize(rec.email):
                 raise UserError(_("The email address %(email)s of %(name)s is not valid.",
                                   email=rec.email, name=rec.name))
+
+    @api.constrains('ingram_end_user_id')
+    def _check_ingram_end_user_id(self):
+        for rec in self:
+            end_user_id = (rec.ingram_end_user_id or '').strip()
+            if len(end_user_id) > INGRAM_END_USER_ID_MAX:
+                raise UserError(_(
+                    "The Ingram Micro End User ID %(id)s of %(name)s has %(count)s characters: "
+                    "Ingram Micro accepts %(max)s at most.", id=end_user_id, name=rec.name,
+                    count=len(end_user_id), max=INGRAM_END_USER_ID_MAX))
 
     @api.constrains('parent_id')
     def _check_parent_id(self):

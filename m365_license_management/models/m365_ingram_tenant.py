@@ -36,7 +36,7 @@ tells Ingram Micro which tenant receives the licenses.
 import logging
 import re
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -51,6 +51,11 @@ _logger = logging.getLogger(__name__)
 DOMAIN_PREFIX_MAX = 27  # microsoft_domain: "Up to 27 characters long"
 GUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 PERIOD_RE = re.compile(r'^\s*(\d+)\s*([a-z]+)', re.I)
+# Date format in the hint (or description) of a vendor required field, e.g. MM-DD-YYYY
+DATE_HINT_RE = re.compile(r'(?<![A-Za-z])(YYYY|YY|MM|DD)([-/. ])(YYYY|YY|MM|DD)\2'
+                          r'(YYYY|YY|MM|DD)(?![A-Za-z])', re.I)
+DATE_TOKENS = {'YYYY': '%Y', 'YY': '%y', 'MM': '%m', 'DD': '%d'}
+DEFAULT_DATE_FORMAT = '%m-%d-%Y'  # agreement_date as Ingram Micro accepted it
 CHECK_AFTER = timedelta(minutes=5)  # first look for the tenant after Ingram's answer
 # Order statuses: the tenant is being created / Ingram Micro accepted the order
 OPEN_STATES = ('submitted', 'sending', 'sent', 'confirmed', 'delivered')
@@ -181,7 +186,8 @@ class M365IngramOrderTenant(models.Model):
             'first_name_agreement': tenant.mca_first_name or '',
             'last_name_agreement': tenant.mca_last_name or '',
             'email_address_agreement': tenant.mca_email or '',
-            'agreement_date': tenant.mca_date.strftime('%m-%d-%Y') if tenant.mca_date else '',
+            # Written in the format of its hint, else DEFAULT_DATE_FORMAT
+            'agreement_date': tenant.mca_date or '',
             'partner_on_record_attestation_accepted': 'attestation_accepted',
             'special_qualifications': 'None',
             'address_approved_by_user': 'approved',
@@ -227,19 +233,41 @@ class M365IngramOrderTenant(models.Model):
                     yield sub_name, sub.get('attributeValue')
 
     @classmethod
-    def _attribute_labels(cls, node, labels):
-        """{attribute name: description of Ingram Micro} of a vendor required info group,
-        e.g. tier1_mpn: Microsoft Partner Number."""
+    def _attribute_labels(cls, node, labels, key='attributeDescription'):
+        """{attribute name: text of Ingram Micro} of a vendor required info group: its
+        description (e.g. tier1_mpn: Microsoft Partner Number), or its hint with
+        ``key='attributeHint'`` (e.g. agreement_date: MM-DD-YYYY)."""
         if isinstance(node, dict):
             name = node.get('attributeName') or node.get('attributename')
-            if name and node.get('attributeDescription'):
-                labels.setdefault(name, node['attributeDescription'])
-            for key in ('additionalAttributes', 'choices'):
-                cls._attribute_labels(node.get(key), labels)
+            text = str(node.get(key) or node.get(key.lower()) or '').strip()
+            if name and text:
+                labels.setdefault(name, text)
+            for sub_key in ('additionalAttributes', 'choices'):
+                cls._attribute_labels(node.get(sub_key), labels, key)
         elif isinstance(node, list):
             for item in node:
-                cls._attribute_labels(item, labels)
+                cls._attribute_labels(item, labels, key)
         return labels
+
+    @staticmethod
+    def _hint_date_format(*texts):
+        """strftime format of the first date format given by the texts (hint, then
+        description of the field), e.g. YYYY-MM-DD -> %Y-%m-%d; else MM-DD-YYYY."""
+        for text in texts:
+            match = DATE_HINT_RE.search(str(text or ''))
+            if not match:
+                continue
+            tokens = [match.group(i).upper() for i in (1, 3, 4)]
+            if sorted(token[0] for token in tokens) == ['D', 'M', 'Y']:
+                return match.group(2).join(DATE_TOKENS[token] for token in tokens)
+        return DEFAULT_DATE_FORMAT
+
+    @classmethod
+    def _attribute_value(cls, name, value, hints, labels):
+        """A date written in the format the hint of the field gives."""
+        if isinstance(value, date):
+            return value.strftime(cls._hint_date_format(hints.get(name), labels.get(name)))
+        return value
 
     def _vendor_info_errors(self):
         """The fields Ingram Micro requires for the plans of the order, checked without
@@ -288,9 +316,10 @@ class M365IngramOrderTenant(models.Model):
         """
         values = self._vendor_info_values()
         preference = values[TENANT_PREFERENCE]
-        labels = {}
+        labels, hints = {}, {}
         for group in (required or {}).get('vriAdditionalAttributes') or []:
             self._attribute_labels(group, labels)
+            self._attribute_labels(group, hints, 'attributeHint')
         overrides = {attr.name: attr._payload(self, line)['attributeValue']
                      for attr in self.account_id.vmf_attribute_ids}
         groups, missing = [], []
@@ -305,6 +334,7 @@ class M365IngramOrderTenant(models.Model):
                     value = values[name]
                 else:  # e.g. tier1_mpn; a list of choices ("yes,no") is not a value
                     value = '' if ',' in str(given or '') else str(given or '')
+                value = self._attribute_value(name, value, hints, labels)
                 value = self._choice_value(name, value, given)
                 if not value:
                     missing.append(name)
@@ -319,7 +349,8 @@ class M365IngramOrderTenant(models.Model):
                                'additionalAttributes': []})
             known = {attr['attributeName'] for attr in groups[0]['additionalAttributes']}
             groups[0]['additionalAttributes'] += [
-                {'attributeName': name, 'attributeValue': overrides.get(name, value)}
+                {'attributeName': name, 'attributeValue': self._attribute_value(
+                    name, overrides.get(name, value), hints, labels)}
                 for name, value in values.items()
                 if name not in known and overrides.get(name, value)]
             if not self.create_tenant and not overrides.get('microsoft_domain',
@@ -331,7 +362,10 @@ class M365IngramOrderTenant(models.Model):
                 "Ingram Micro requires tier1_mpn (Microsoft Partner Number): enter your "
                 "Microsoft Partner ID (MPN) on Ingram Micro account %s.",
                 self.account_id.name))
-        missing = ", ".join("%s (%s)" % (name, labels[name]) if labels.get(name) else name
+        # With what Ingram Micro says of the field: description; hint
+        texts = {name: "; ".join(filter(None, (labels.get(name), hints.get(name))))
+                 for name in set(missing)}
+        missing = ", ".join("%s (%s)" % (name, texts[name]) if texts[name] else name
                             for name in sorted(set(missing)))
         if missing and self.create_tenant:
             raise M365IngramError(_(
@@ -465,7 +499,8 @@ class M365TenantIngramCreation(models.Model):
             })
         if not errors:
             # What the order will send: the fields Ingram Micro requires (e.g. tier1_mpn)
-            # are reported now, not when the order fails
+            # and the End User ID are reported now, not when the order fails
+            errors += list(filter(None, [order._end_user_id_error()]))
             errors += order._vendor_info_errors()
         return errors
 

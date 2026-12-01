@@ -24,6 +24,7 @@ HTTP_CALL = ACCOUNT + '.requests.request'
 SLEEP = ACCOUNT + '.time.sleep'
 ORDERS = '/resellers/v7/orders'
 SEARCH = '/resellers/v6/orders/search'
+DETAILS = '/resellers/v6.1/orders/%s'
 
 
 class FakeIngram:
@@ -1075,3 +1076,127 @@ class TestM365IngramGaps(IngramCommon):
         Event._cron_cleanup()
         self.assertFalse(old.exists())
         self.assertTrue(failed.exists())
+
+    # ------------------------------------------------------------------
+    # Order details
+    def test_read_details(self):
+        """Read from Ingram Micro: the status of the lines and their subscription
+        ("subcription" dates as spelled by Ingram Micro), a line matched by its number,
+        else by its part number; a value left out later is kept."""
+        plan_e5 = self.env['m365.ingram.plan'].create({
+            'account_id': self.account.id, 'plan_id': '438293',
+            'name': 'Microsoft 365 E5 (NCE COM MTH)', 'ingram_part_number': 'MS-E5-M',
+            'vendor_part_number': 'CFQ7TTC0LFLZ:0001', 'unit_price': 57.0})
+        order = self._order(line_ids=[
+            (0, 0, {'plan_id': self.plan.id, 'quantity': 5}),
+            (0, 0, {'plan_id': plan_e5.id, 'quantity': 2})])
+        order.action_submit()
+        with patch(IM_PATH, side_effect=FakeIngram({('POST', ORDERS): {}})):
+            order.with_user(self.admin).action_approve()
+        line_e3, line_e5 = order.line_ids
+        with self.assertRaises(UserError):  # no Ingram order number yet
+            order.with_user(self.admin).action_read_details()
+        order._confirm(['20-AB1', '20-AB2'], 'test')
+        with self.assertRaises(AccessError):
+            order.with_user(self.user).action_read_details()
+
+        fake = FakeIngram({
+            ('GET', DETAILS % '20-AB1'): {'orderStatus': 'PROCESSING', 'lines': [{
+                'customerLineNumber': '001', 'ingramPartNumber': 'MS-E3-M',
+                'lineStatus': 'Delivered', 'quantityConfirmed': 5,
+                'serviceContractInfo': {'subscriptions': {
+                    'subscriptionId': 'SUB-E3', 'subscriptionTerm': '1', 'renewalTerm': '1',
+                    'billingModel': 'MONTH', 'subcriptionStartDate': '2026-12-01',
+                    'subcriptionEndDate': '2027-11-30'}}}]},
+            # Line number re-sequenced by Ingram Micro: matched by its part number
+            ('GET', DETAILS % '20-AB2'): {'orderStatus': 'SHIPPED', 'lines': [{
+                'customerLineNumber': '001', 'vendorPartNumber': 'cfq7ttc0lflz:0001',
+                'lineStatus': 'In Progress',
+                'serviceContractInfo': {'subscriptions': {}}}]},
+        })
+        with patch(IM_PATH, side_effect=fake):
+            action = order.with_user(self.admin).action_read_details()
+        self.assertEqual([c[1] for c in fake.calls], [DETAILS % '20-AB1', DETAILS % '20-AB2'])
+        self.assertEqual(action['params']['type'], 'info')
+        self.assertEqual((order.ingram_status, bool(order.details_date)),
+                         ('PROCESSING, SHIPPED', True))
+        self.assertRecordValues(line_e3, [{
+            'ingram_line_status': 'Delivered', 'quantity_confirmed': 5,
+            'ingram_subscription_id': 'SUB-E3', 'subscription_term': '1',
+            'renewal_term': '1', 'billing_model': 'MONTH',
+            'subscription_start': fields.Date.to_date('2026-12-01'),
+            'subscription_end': fields.Date.to_date('2027-11-30')}])
+        self.assertEqual((line_e5.ingram_line_status, line_e5.ingram_subscription_id),
+                         ('In Progress', False))
+        self.assertIn('Ingram Micro subscription(s): SUB-E3.',
+                      ' '.join(order.message_ids.mapped('body')))
+
+        # Later: the E5 subscription; the E3 one is left out and kept
+        fake = FakeIngram({('GET', DETAILS % '20-AB2'): {'lines': [{
+            'customerLineNumber': '2', 'lineStatus': 'Delivered',
+            'serviceContractInfo': {'subscriptions': [{'subscriptionId': 'SUB-E5',
+                                                       'subscriptionStartDate': 'bad'}]}}]}})
+        with patch(IM_PATH, side_effect=fake):
+            action = order.with_user(self.admin).action_read_details()
+        self.assertEqual(action['params']['type'], 'success')
+        self.assertIn('SUB-E3, SUB-E5', action['params']['message'])
+        self.assertEqual(order.ingram_status, 'PROCESSING, SHIPPED')  # not given: kept
+        self.assertEqual((line_e3.ingram_subscription_id, line_e3.ingram_line_status),
+                         ('SUB-E3', 'Delivered'))
+        self.assertEqual((line_e5.ingram_subscription_id, line_e5.subscription_start),
+                         ('SUB-E5', False))
+
+        # Refused: told, nothing changed
+        refused = M365IngramError('HTTP 404: Data not found', 404)
+        with patch(IM_PATH, side_effect=refused):
+            action = order.with_user(self.admin).action_read_details()
+        self.assertEqual(action['params']['type'], 'danger')
+        self.assertIn('Data not found', action['params']['message'])
+        self.assertEqual(line_e5.ingram_subscription_id, 'SUB-E5')
+
+    def test_read_details_cron(self):
+        """Read every 6 hours for the orders confirmed in the last 7 days whose lines miss
+        their subscription; an app without the API product is asked once."""
+        Order = self.env['m365.ingram.order']
+        now = fields.Datetime.now()
+        pending = self._sent(['20-PP1'])
+        subscribed = self._sent(['20-SS1'])
+        subscribed.line_ids.ingram_subscription_id = 'SUB-1'
+        old = self._sent(['20-OO1'])
+        old.confirmed_date = now - timedelta(days=8)
+        sent = self._sent()  # not confirmed yet
+        fake = FakeIngram({('GET', DETAILS % '20-PP1'): {'lines': [{
+            'customerLineNumber': '1',
+            'serviceContractInfo': {'subscriptions': {'subscriptionId': 'SUB-P'}}}]}})
+        with patch(IM_PATH, side_effect=fake):
+            Order._cron_read_details()
+        self.assertEqual([c[1] for c in fake.calls], [DETAILS % '20-PP1'])
+        self.assertEqual(pending.line_ids.ingram_subscription_id, 'SUB-P')
+        self.assertFalse(old.details_date or sent.details_date or subscribed.details_date)
+
+        self._sent(['20-QQ1'])
+        self._sent(['20-RR1'])
+        fake = FakeIngram({('GET', DETAILS % '20-QQ1'): M365IngramNoProduct(
+            'HTTP 401: no API product', 401)})
+        with patch(IM_PATH, side_effect=fake):
+            Order._cron_read_details()
+        self.assertEqual([c[1] for c in fake.calls], [DETAILS % '20-QQ1'])
+        self.assertTrue(self.env.ref('m365_license_management.ir_cron_m365_ingram_details'))
+
+    def test_end_user_id_length(self):
+        """Ingram Micro accepts an End User ID of 10 characters at most (endUserId of the
+        lines): refused on the customer, and an ID saved before stops the order."""
+        customer = self.tenant.tenant_customer_id
+        with self.assertRaises(UserError):
+            customer.ingram_end_user_id = '00123456789'
+        customer.ingram_end_user_id = ' 0012345678 '  # 10 characters once stripped
+        self.assertEqual(self._submitted().state, 'submitted')
+        self.env.flush_all()  # else the ID written above overwrites the SQL update
+        self.env.cr.execute("UPDATE customer_customer SET ingram_end_user_id = %s "
+                            "WHERE id = %s", ['00123456789', customer.id])
+        customer.invalidate_recordset(['ingram_end_user_id'])
+        with self.assertRaises(UserError) as error:
+            self._submitted()
+        self.assertIn('has 11 characters: Ingram Micro accepts 10 at most',
+                      str(error.exception))
+        self.assertIn('customer Contoso Ltd', str(error.exception))

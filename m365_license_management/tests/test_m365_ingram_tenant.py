@@ -405,6 +405,51 @@ class TestM365IngramTenant(IngramCommon):
         self.assertEqual((values['customer_tax_id'], values['customer_culture']),
                          ('29AAAFG0000A1Z1', 'en-US'))
 
+    def test_date_hint(self):
+        """attributeHint of a field: a date is written in the format it gives (else
+        MM-DD-YYYY), and it is told with the field when the field is missing."""
+        Order = self.env['m365.ingram.order']
+        self.assertEqual(Order._hint_date_format('DD.MM.YYYY'), '%d.%m.%Y')
+        self.assertEqual(Order._hint_date_format('', 'Agreement date (yyyy-mm-dd)'),
+                         '%Y-%m-%d')
+        self.assertEqual(Order._hint_date_format('Date of acceptance', None), '%m-%d-%Y')
+        self.assertEqual(Order._hint_date_format('MM-MM-YYYY'), '%m-%d-%Y')
+        info = copy.deepcopy(REQUIRED_INFO)
+        group = info[0]['vriAdditionalAttributes'][0]['additionalAttributes']
+        new_fields = group[1]['choices'][0]['choices']
+        next(a for a in new_fields if a['attributeName'] == 'agreement_date')[
+            'attributeHint'] = 'Date of acceptance, YYYY/MM/DD'
+        new_fields.append(sub('customer_po_ref', attributeDescription='PO reference',
+                              attributeHint='Up to 20 characters'))
+        fake = self._fake()
+        fake.routes[('POST', VRI)] = info
+        self._check(fake=fake)
+        self.assertEqual(self.new.provision_state, 'draft')
+        self.assertIn('customer_po_ref (PO reference; Up to 20 characters)',
+                      self.new.provision_error)
+        self.env['m365.ingram.vmf.attribute'].create({
+            'account_id': self.account.id, 'level': 'line', 'name': 'customer_po_ref',
+            'source': 'fixed', 'value': 'PO-77'})
+        self._check(fake=fake)
+        self.assertEqual(self.new.provision_state, 'ready', self.new.provision_error)
+        self._create(fake)
+        values = attributes(fake.bodies('POST', ORDERS)[0])
+        self.assertEqual((values['agreement_date'], values['customer_po_ref']),
+                         ('2026/11/10', 'PO-77'))
+
+    def test_check_end_user_id_length(self):
+        """An End User ID longer than Ingram Micro accepts (saved before the limit) is
+        reported by Check, before any order."""
+        customer = self.env['customer.customer'].create({'name': 'Fabrikam Group'})
+        self.env.cr.execute("UPDATE customer_customer SET ingram_end_user_id = %s "
+                            "WHERE id = %s", ['00123456789', customer.id])
+        customer.invalidate_recordset(['ingram_end_user_id'])
+        self.new.tenant_customer_id = customer
+        self._check()
+        self.assertEqual(self.new.provision_state, 'draft')
+        self.assertIn('Ingram Micro accepts 10 at most', self.new.provision_error)
+        self.assertFalse(self.new.ingram_order_ids)
+
     def test_without_required_info(self):
         self._check()
         fake = self._fake()
