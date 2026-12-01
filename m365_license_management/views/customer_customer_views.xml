@@ -252,6 +252,7 @@
                                 <group string="Misc" name="misc">
                                     <field name="company_registry"/>
                                     <field name="ref"/>
+                                    <field name="ingram_end_user_id"/>
                                     <field name="company_id" groups="base.group_multi_company"
                                            options="{'no_create': True}" placeholder="Visible to all"/>
                                     <field name="industry_id" options="{'no_create': True}"/>

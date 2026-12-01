@@ -159,7 +159,7 @@ class TestM365Ingram(IngramCommon):
         with patch(HTTP_CALL, return_value=bad), self.assertRaisesRegex(
                 M365IngramError, r'^HTTP 400: Invalid Request Object \(endUserInfo '
                                  r'\(value: Email domain not allowed, code=E12\); '
-                                 r'lines\[0\]\.quantity: Too high\)$'), \
+                                 r'lines\[0\]\.quantity: Too high\) Trace ID: abc\.$'), \
                 self.assertLogs('odoo.addons.m365_license_management.models.'
                                 'm365_ingram_account', 'WARNING') as logs:
             self.account._im_request('POST', ORDERS, json_body={})
@@ -524,6 +524,41 @@ class TestM365Ingram(IngramCommon):
                 'HTTP 500: Internal Server Error', 500)})):
             order.with_user(self.admin).action_approve()
         self.assertTrue(order.send_attempted)  # unknown result: looked for on retry
+
+    def test_end_user_refused(self):
+        """Ingram Micro unable to find or create the end user: the order says to enter the
+        Ingram Micro End User ID of the customer, then sent as endUserId."""
+        refused = M365IngramError(
+            'HTTP 400: Invalid Request Object (endUserInfo (value: Please provide valid '
+            'end-user information. We are unable to fetch,create and update the end '
+            'user.)) Trace ID: 14b1.', 400)
+        order = self._submitted()
+        fake = FakeIngram({('POST', ORDERS): refused})
+        with patch(IM_PATH, side_effect=fake):
+            order.with_user(self.admin).action_approve()
+        self.assertNotIn('endUserId', fake.bodies('POST', ORDERS)[0]['endUserInfo'])
+        self.assertEqual((order.state, order.send_attempted), ('failed', False))
+        self.assertIn('Trace ID: 14b1.', order.error_message)
+        self.assertIn('ask Ingram Micro for the End User ID of Contoso Ltd',
+                      order.error_message)
+        # The ID of the company of a contact customer is used too
+        customer = self.tenant.tenant_customer_id
+        contact = self.env['customer.customer'].create({'name': 'Megan Bowen',
+                                                       'parent_id': customer.id})
+        customer.ingram_end_user_id = ' 0012345678 '
+        self.tenant.tenant_customer_id = contact
+        self.assertEqual(order._end_user_info()['endUserId'], '0012345678')
+        self.tenant.tenant_customer_id = customer
+        fake = FakeIngram({('POST', ORDERS): {'confirmationNumber': 'C-EU'}})
+        with patch(IM_PATH, side_effect=fake):
+            order.with_user(self.admin).action_retry()
+        self.assertEqual(fake.bodies('POST', ORDERS)[0]['endUserInfo']['endUserId'],
+                         '0012345678')
+        self.assertEqual(order.state, 'sent')
+        # Refused with the ID: the ID is to check, not to ask for
+        self.assertIn('check the ID with Ingram Micro', order._refusal_hint(str(refused)))
+        self.assertEqual(order._refusal_hint('HTTP 400: Invalid part number.'),
+                         'HTTP 400: Invalid part number.')
 
     def test_order_checks(self):
         Order = self.env['m365.ingram.order'].with_user(self.admin)

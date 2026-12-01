@@ -407,11 +407,19 @@ class M365IngramOrder(models.Model):
             ('code', '=ilike', text)], limit=1) if country else False
         return state.code if state and len(state.code) <= 3 else ''
 
+    def _end_user_id(self):
+        """ID of the end user in Ingram Micro: of the customer, else of its company."""
+        customer = self.tenant_id.tenant_customer_id
+        return ((customer.ingram_end_user_id or '').strip()
+                or (customer.parent_id.ingram_end_user_id or '').strip())
+
     def _end_user_info(self):
         tenant = self.tenant_id
         customer = tenant.tenant_customer_id
         contact = self._contact()
         info = {
+            # Without it, Ingram Micro looks for the end user or creates it from the data
+            'endUserId': self._end_user_id(),
             'companyName': customer.name or tenant.name,
             'contact': " ".join(filter(None, (contact['first_name'], contact['last_name']))),
             'addressLine1': customer.street or tenant.address_line1,
@@ -484,6 +492,27 @@ class M365IngramOrder(models.Model):
             body['lines'].append(vals)
         return body
 
+    def _refusal_hint(self, message):
+        """The refusal of Ingram Micro, with what to do when it is known."""
+        if 'endUserInfo' not in message or 'end user' not in message.lower():
+            return message
+        customer = self.tenant_id.tenant_customer_id
+        if not customer:
+            return "%s %s" % (message, _(
+                "Ingram Micro could not find nor create the end user of the order: link "
+                "tenant %s to a tenant customer and enter its Ingram Micro End User ID, "
+                "given by Ingram Micro (quote the trace ID), then Retry.",
+                self.tenant_id.name))
+        if self._end_user_id():
+            return "%s %s" % (message, _(
+                "Ingram Micro refused the end user with Ingram Micro End User ID %(id)s of "
+                "customer %(customer)s: check the ID with Ingram Micro (quote the trace ID).",
+                id=self._end_user_id(), customer=customer.name))
+        return "%s %s" % (message, _(
+            "Ingram Micro could not find nor create the end user of the order: ask Ingram "
+            "Micro for the End User ID of %s (quote the trace ID), enter it as Ingram Micro "
+            "End User ID on the customer, then Retry.", customer.name))
+
     def _find_at_ingram(self):
         """Orders of Ingram Micro with this PO number."""
         self.ensure_one()
@@ -555,8 +584,9 @@ class M365IngramOrder(models.Model):
             # refused (UAT: HTTP 500 "Invalid client identifier"): the order was not sent
             sent = (not isinstance(exc, M365IngramAuthError)
                     and bool(exc.status and exc.status >= 500))
-            self.write({'state': 'failed', 'error_message': str(exc), 'send_attempted': sent})
-            self._log('failed', str(exc))
+            message = self._refusal_hint(str(exc))
+            self.write({'state': 'failed', 'error_message': message, 'send_attempted': sent})
+            self._log('failed', message)
             self._commit()
             return False
         self.write({

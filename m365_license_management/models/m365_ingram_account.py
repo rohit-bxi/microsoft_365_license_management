@@ -253,13 +253,20 @@ class M365IngramAccount(models.Model):
             return "HTTP %s: %s" % (resp.status_code, (resp.text or '')[:300])
         errors = data.get('errors') if isinstance(data, dict) else None
         if isinstance(errors, list) and errors:
-            parts = []
+            parts, traces = [], []
             for err in errors:
+                if not isinstance(err, dict):
+                    continue
                 detail = "; ".join(self._format_error_field(f)
                                    for f in err.get('fields') or [] if isinstance(f, dict))
                 text = err.get('message') or err.get('type') or ''
                 parts.append("%s (%s)" % (text, detail) if detail else text)
-            return "HTTP %s: %s" % (resp.status_code, " ".join(parts))
+                trace = err.get('traceid') or err.get('traceId')
+                if trace and str(trace) not in traces:
+                    traces.append(str(trace))
+            text = "HTTP %s: %s" % (resp.status_code, " ".join(parts))
+            # Asked by Ingram Micro support; the log of the server may not be kept
+            return "%s Trace ID: %s." % (text, ", ".join(traces)) if traces else text
         fault = data.get('fault') if isinstance(data, dict) else None
         if isinstance(fault, dict) and NO_API_PRODUCT in str(
                 (fault.get('detail') or {}).get('errorcode') or ''):

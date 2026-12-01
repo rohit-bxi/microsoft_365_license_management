@@ -59,6 +59,12 @@ class CustomerCustomer(models.Model):
     vat = fields.Char(string="Tax ID", index=True, tracking=True)
     company_registry = fields.Char(string="Company Registry")
     ref = fields.Char(string="Reference", index=True)
+    ingram_end_user_id = fields.Char(
+        string="Ingram Micro End User ID", tracking=True, copy=False,
+        help="ID of this customer as end user in Ingram Micro, sent as endUserId with the "
+             "license orders (also for its contacts). Needed when Ingram Micro answers "
+             "that it is unable to fetch or create the end user: ask Ingram Micro for the "
+             "ID of the customer.")
     industry_id = fields.Many2one('res.partner.industry', string="Industry")
     user_id = fields.Many2one('res.users', string="Salesperson", tracking=True,
                               domain=[('share', '=', False)])

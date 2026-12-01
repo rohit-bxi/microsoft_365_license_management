@@ -312,6 +312,7 @@ Settings › Technical › Scheduled Actions (all active by default):
 | Point | Action |
 |-------|--------|
 | Ingram account answers "no API product" | Use the Client ID / Secret of the approved app, API URL matching it (sandbox or production) |
+| Ingram order refused: *endUserInfo … unable to fetch, create and update the end user* | Ingram cannot find or create the customer as end user. Send the trace ID of the order error to Ingram support; enter the End User ID they give on the customer (Sales & Purchase › *Ingram Micro End User ID*, sent as `endUserId`), then Retry |
 | Install Shared App never run against Microsoft yet | Test it in the Partner Center sandbox first (plan, Phase 0): Partner Center consent, then Odoo grants the application permissions through GDAP |
 | DNS provider API (Cloudflare) | Not built: TXT records are sent to the customer |
 | Client secrets expire | Note the expiry of the Partner Center, shared app and Ingram secrets |
