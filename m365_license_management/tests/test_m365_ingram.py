@@ -328,9 +328,12 @@ class TestM365Ingram(IngramCommon):
                 'subscriptionDetails': [{
                     'billingPeriod': {'billingPeriodUnit': 'MONTHS', 'billingPeriod': '1'},
                     'options': [{'resourceId': 'res-1', 'minUnits': '1', 'maxUnits': '300'}]}]},
+            # Answered for the part number, with all its plans (here the annual one first)
             ('POST', '/resellers/v6/catalog/priceandavailability'): [{
-                'index': 0, 'productStatusCode': 'S', 'subscriptionPrice': [{
-                    'planId': '438292', 'options': [{'resourcePricing': [
+                'index': 0, 'productStatusCode': 'S', 'subscriptionPrice': [
+                    {'planID': '438293', 'options': [{'resourcePricing': [
+                        {'unitPrice': 29000.0, 'currencyCode': 'INR'}]}]},
+                    {'planID': '438292', 'options': [{'resourcePricing': [
                         {'unitPrice': 2475.5, 'currencyCode': 'INR'}]}]}]}],
         })
         with patch(IM_PATH, side_effect=fake):
@@ -340,8 +343,31 @@ class TestM365Ingram(IngramCommon):
                           plan.min_units, plan.max_units, plan.billing_period),
                          ('MS-E3-M2', 'CFQ7TTC0LFLZ:0001', 'res-1', 1, 300, '1 months'))
         self.assertEqual((plan.unit_price, plan.currency_id.name), (2475.5, 'INR'))
+        # Asked by part number: with the plan ID Ingram Micro answers 404 "Data not found"
         self.assertEqual(fake.bodies('POST', '/resellers/v6/catalog/priceandavailability'),
-                         [{'products': [{'planID': '438292', 'quantityRequested': '1'}]}])
+                         [{'products': [{'vendorPartNumber': 'CFQ7TTC0LFLZ:0001'}]}])
+        # Two plans of the same part number: asked once
+        other = self.plan.copy({'plan_id': '438293', 'name': 'Microsoft 365 E3 (NCE COM ANN)',
+                                'vendor_part_number': 'CFQ7TTC0LFLZ:0001'})
+        with patch(IM_PATH, side_effect=fake):
+            (self.plan | other)._refresh_prices()
+        self.assertEqual(fake.bodies('POST', '/resellers/v6/catalog/priceandavailability')[-1],
+                         {'products': [{'vendorPartNumber': 'CFQ7TTC0LFLZ:0001'}]})
+        self.assertEqual((self.plan.unit_price, other.unit_price), (2475.5, 29000.0))
+        # Without part number: by plan ID, matched on the index of the item
+        self.plan.write({'vendor_part_number': False, 'ingram_part_number': False})
+        self.assertEqual(self.plan._price_product(), {'planID': '438292'})
+        fake.routes[('POST', '/resellers/v6/catalog/priceandavailability')] = [{
+            'index': 0, 'pricing': {'customerPrice': 2500.0, 'currencyCode': 'INR'}}]
+        with patch(IM_PATH, side_effect=fake):
+            self.plan._refresh_prices()
+        self.assertEqual(self.plan.unit_price, 2500.0)
+        # The sandbox: the plans of the part number, without pricing options
+        fake.routes[('POST', '/resellers/v6/catalog/priceandavailability')] = [{
+            'index': 0, 'subscriptionPrice': [{'planID': '438292', 'options': []}]}]
+        with patch(IM_PATH, side_effect=fake), \
+                self.assertRaisesRegex(M365IngramError, 'no pricing options'):
+            self.plan._refresh_prices()
         fake.routes[('POST', '/resellers/v6/catalog/priceandavailability')] = [{
             'productStatusCode': 'E', 'productStatusMessage': 'Plan not authorized'}]
         with patch(IM_PATH, side_effect=fake), \

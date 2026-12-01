@@ -122,34 +122,59 @@ class M365IngramPlan(models.Model):
                     pass
             plan.sudo().write(vals)
 
+    def _price_product(self):
+        """Product of the plan in the price and availability call. Ingram Micro answers
+        for a part number, with all the plans of the part number; for a plan ID it answers
+        HTTP 404 "Data not found" (also with the part number)."""
+        self.ensure_one()
+        if self.vendor_part_number:
+            return {'vendorPartNumber': self.vendor_part_number}
+        if self.ingram_part_number:
+            return {'ingramPartNumber': self.ingram_part_number}
+        return {'planID': self.plan_id}
+
     def _refresh_prices(self):
         """Prices of the plans (price and availability API), 50 per call."""
         for account in self.account_id:
             plans = self.filtered(lambda p: p.account_id == account)
             for start in range(0, len(plans), PRICE_BATCH):
                 batch = plans[start:start + PRICE_BATCH]
+                products = []
+                for plan in batch:  # plans of the same part number: asked once
+                    if plan._price_product() not in products:
+                        products.append(plan._price_product())
                 _status, data = account._im_request(
                     'POST', '/resellers/v6/catalog/priceandavailability',
                     params={'includePricing': 'true', 'includeAvailability': 'false'},
-                    json_body={'products': [{'planID': p.plan_id, 'quantityRequested': '1'}
-                                            for p in batch]})
+                    json_body={'products': products})
                 items = data if isinstance(data, list) else data.get('products') or [data]
-                for plan, item in self._match_price_items(batch, items):
+                for plan, item in self._match_price_items(batch, products, items):
                     plan._write_price(item)
 
     @staticmethod
-    def _match_price_items(plans, items):
-        """(plan, P&A item) pairs, matched on the plan ID or the position."""
-        by_plan = {}
-        for index, item in enumerate(items):
+    def _price_plan_id(price):
+        """Plan ID of a subscription price: ``planID`` (Ingram Micro) or ``planId``."""
+        if not isinstance(price, dict):
+            return ''
+        return str(price.get('planID') or price.get('planId') or '')
+
+    @classmethod
+    def _match_price_items(cls, plans, products, items):
+        """(plan, P&A item) pairs, matched on the plan ID, else on the index of the
+        product asked (``index`` of the item: the items may come in another order)."""
+        by_plan, by_index = {}, {}
+        for position, item in enumerate(items):
             if not isinstance(item, dict):
                 continue
             for price in item.get('subscriptionPrice') or []:
-                if isinstance(price, dict) and price.get('planId'):
-                    by_plan[str(price['planId'])] = item
-            by_plan.setdefault(('index', index), item)
-        for index, plan in enumerate(plans):
-            item = by_plan.get(plan.plan_id) or by_plan.get(('index', index))
+                plan_id = cls._price_plan_id(price)
+                if plan_id:
+                    by_plan.setdefault(plan_id, item)
+            index = item.get('index', position)
+            by_index.setdefault(int(index) if str(index).isdigit() else position, item)
+        for plan in plans:
+            item = (by_plan.get(plan.plan_id)
+                    or by_index.get(products.index(plan._price_product())))
             if item:
                 yield plan, item
 
@@ -160,7 +185,7 @@ class M365IngramPlan(models.Model):
                                     msg=item.get('productStatusMessage') or '-'))
         price, currency = None, None
         for sub in item.get('subscriptionPrice') or []:
-            if str(sub.get('planId') or self.plan_id) != self.plan_id:
+            if (self._price_plan_id(sub) or self.plan_id) != self.plan_id:
                 continue
             for option in sub.get('options') or []:
                 for pricing in option.get('resourcePricing') or []:
@@ -175,7 +200,9 @@ class M365IngramPlan(models.Model):
             pricing = item.get('pricing') or {}
             price, currency = pricing.get('customerPrice'), pricing.get('currencyCode')
         if price is None:
-            raise M365IngramError(_("Ingram Micro returned no price for %s.", self.name))
+            raise M365IngramError(_(
+                "Ingram Micro returned no price for %s: the plan has no pricing options for "
+                "your account (the sandbox gives none).", self.name))
         currency_rec = self.env['res.currency'].with_context(active_test=False).search(
             [('name', '=', (currency or '').upper())], limit=1)
         self.sudo().write({'unit_price': float(price), 'currency_id': currency_rec.id or False,
