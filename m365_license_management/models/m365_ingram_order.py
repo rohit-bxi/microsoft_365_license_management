@@ -29,10 +29,12 @@ import hmac
 import json
 import logging
 import re
+import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 from markupsafe import Markup, escape
+from psycopg2.extensions import TransactionRollbackError
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
@@ -59,6 +61,7 @@ END_CUSTOMER_REF_MAX = 18     # endCustomerOrderNumber
 LINES_MAX = 999               # customerLineNumber: 3 characters
 END_USER_LIMITS = {'companyName': 40, 'addressLine1': 70, 'addressLine2': 70, 'city': 25,
                    'state': 3, 'postalCode': 10, 'countryCode': 10}
+SAVE_ATTEMPTS = 3  # answer of Ingram Micro refused by PostgreSQL: saved again
 DETAILS_PATH = '/resellers/v6.1/orders/%s'
 DETAILS_FOR = timedelta(days=7)  # details read after the confirmation, until subscribed
 # Field of an order line: keys of the subscription in the order details ("subcription" as
@@ -177,6 +180,35 @@ class M365IngramOrder(models.Model):
         """Keep the result of Ingram Micro calls, which cannot be undone."""
         if not config['test_enable']:
             self.env.cr.commit()
+
+    def _rollback(self):
+        if not config['test_enable']:
+            self.env.cr.rollback()
+
+    def _save_result(self, save):
+        """Save the answer of Ingram Micro to a call that cannot be undone (``save``
+        writes it), in a transaction started after the call.
+
+        The call takes seconds: a change of the order or of its tenant made meanwhile
+        (e.g. its automatic provisioning started) made PostgreSQL refuse to save the
+        answer in the transaction started before the call ("could not serialize access
+        due to concurrent update"). The request was then run again, and the answer lost:
+        the order stayed Sending (UAT, 1 December 2026). Refused anyway (a change in the
+        same instant), the answer is saved again in a new transaction.
+        """
+        for attempt in range(1, SAVE_ATTEMPTS + 1):
+            self._commit()  # a new transaction: sees the changes made during the call
+            try:
+                save()
+                self._commit()
+                return
+            except TransactionRollbackError as exc:  # serialization failure, deadlock
+                self._rollback()
+                if attempt == SAVE_ATTEMPTS:
+                    raise
+                _logger.info("Answer of Ingram Micro for license order %s saved again "
+                             "(concurrent update): %s", self.name, exc)
+                time.sleep(0.5 * attempt)
 
     def _log(self, status, message):
         self.ensure_one()
@@ -351,7 +383,8 @@ class M365IngramOrder(models.Model):
                         "cannot be cancelled): %s", "; ".join(errors))
             self._log('failed', message)
             return self.env['m365.tenant']._notify(message, 'danger')
-        self._mark_cancelled(_("Cancelled at Ingram Micro by %s.", self.env.user.name))
+        message = _("Cancelled at Ingram Micro by %s.", self.env.user.name)
+        self._save_result(lambda: self._mark_cancelled(message))
         return self.env['m365.tenant']._notify(_("%s is cancelled at Ingram Micro.",
                                                  self.name))
 
@@ -600,7 +633,8 @@ class M365IngramOrder(models.Model):
                     not_searched = True
                     _logger.info("License order %s not looked up: %s", self.name, exc)
                 if found:
-                    self._apply_found(found, _("found at Ingram Micro"))
+                    self._save_result(lambda: self._apply_found(
+                        found, _("found at Ingram Micro")))
                     return True
             # Part number, resource ID and billing period of the plans (catalog details):
             # Ingram Micro refuses a subscription line without them
@@ -635,9 +669,7 @@ class M365IngramOrder(models.Model):
         except M365IngramTimeout as exc:
             message = _("%s Retry looks for the order at Ingram Micro first, so that it is "
                         "not ordered twice.", exc)
-            self.write({'state': 'failed', 'error_message': message})
-            self._log('failed', message)
-            self._commit()
+            self._save_result(lambda: self._mark_failed(message))
             return False
         except M365IngramError as exc:
             # 4xx: refused, nothing created. 5xx: unknown, look for it on retry. Login
@@ -645,21 +677,24 @@ class M365IngramOrder(models.Model):
             sent = (not isinstance(exc, M365IngramAuthError)
                     and bool(exc.status and exc.status >= 500))
             message = self._refusal_hint(str(exc))
-            self.write({'state': 'failed', 'error_message': message, 'send_attempted': sent})
-            self._log('failed', message)
-            self._commit()
+            self._save_result(lambda: self._mark_failed(message, send_attempted=sent))
             return False
-        self.write({
-            'state': 'sent', 'sent_date': fields.Datetime.now(),
-            'confirmation_number': data.get('confirmationNumber') or False,
-        })
+        self._save_result(lambda: self._mark_sent(data))
+        return True
+
+    def _mark_failed(self, message, **vals):
+        self.write(dict(vals, state='failed', error_message=message))
+        self._log('failed', message)
+
+    def _mark_sent(self, data):
+        """Ingram Micro accepted the order: it creates it in the background."""
+        number = data.get('confirmationNumber') or False
+        self.write({'state': 'sent', 'sent_date': fields.Datetime.now(),
+                    'confirmation_number': number})
         self.message_post(body=Markup("<p>%s</p>") % escape(_(
             "Order sent to Ingram Micro. Confirmation: %(number)s. %(message)s",
-            number=data.get('confirmationNumber') or '-', message=data.get('message') or '')))
-        self._log('success', _("sent to Ingram Micro, confirmation %s.",
-                               data.get('confirmationNumber') or '-'))
-        self._commit()
-        return True
+            number=number or '-', message=data.get('message') or '')))
+        self._log('success', _("sent to Ingram Micro, confirmation %s.", number or '-'))
 
     def _confirm(self, numbers, origin):
         """Ingram Micro created the order(s)."""

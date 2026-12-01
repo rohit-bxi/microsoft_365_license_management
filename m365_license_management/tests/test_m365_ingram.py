@@ -7,6 +7,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import requests
+from psycopg2 import errors as pg_errors
 
 from odoo import fields
 from odoo.exceptions import AccessError, UserError, ValidationError
@@ -14,6 +15,7 @@ from odoo.tests import HttpCase, new_test_user, tagged
 
 from ..models.m365_ingram_account import (M365IngramError, M365IngramNoProduct,
                                          M365IngramTimeout)
+from ..models.m365_ingram_order import M365IngramOrder
 from .common import (ADMIN_GROUP, GRAPH_PATH, GUID_A, MODELS, USER_GROUP, FakeGraph,
                      M365Common, http_response, map_tenants)
 
@@ -22,6 +24,7 @@ IM_PATH = ACCOUNT + '.M365IngramAccount._im_request'
 TOKEN_GET = ACCOUNT + '.requests.get'
 HTTP_CALL = ACCOUNT + '.requests.request'
 SLEEP = ACCOUNT + '.time.sleep'
+ORDER_SLEEP = MODELS + '.m365_ingram_order.time.sleep'
 ORDERS = '/resellers/v7/orders'
 SEARCH = '/resellers/v6/orders/search'
 DETAILS = '/resellers/v6.1/orders/%s'
@@ -1200,3 +1203,50 @@ class TestM365IngramGaps(IngramCommon):
         self.assertIn('has 11 characters: Ingram Micro accepts 10 at most',
                       str(error.exception))
         self.assertIn('customer Contoso Ltd', str(error.exception))
+
+    # ------------------------------------------------------------------
+    # Answer of Ingram Micro and concurrent updates
+    def _send_refused_once(self, answer, refusals=1):
+        """Approve an order, PostgreSQL refusing ``refusals`` times to save the answer of
+        Ingram Micro (UAT, 1 December 2026: the provisioning of the tenant was started
+        during the call): ``(order, rollback mock, sleep mock)``."""
+        order = self._submitted()
+        real_log = M365IngramOrder._log
+        refused = []
+
+        def log(rec, status, message):
+            if status in ('failed', 'success') and len(refused) < refusals:
+                refused.append(status)
+                raise pg_errors.SerializationFailure(
+                    'could not serialize access due to concurrent update')
+            return real_log(rec, status, message)
+
+        with patch(IM_PATH, side_effect=FakeIngram({('POST', ORDERS): answer})), \
+                patch.object(M365IngramOrder, '_log', autospec=True, side_effect=log), \
+                patch.object(M365IngramOrder, '_rollback', autospec=True) as rollback, \
+                patch(ORDER_SLEEP) as sleep:
+            order.with_user(self.admin).action_approve()
+        return order, rollback, sleep
+
+    def test_answer_saved_after_concurrent_update(self):
+        """The refusal and the acceptance of Ingram Micro are saved again when PostgreSQL
+        refuses them for a change made meanwhile: never lost, the order not left
+        Sending."""
+        refused = M365IngramError('HTTP 400: Invalid Request Object (endUserInfo)', 400)
+        order, rollback, sleep = self._send_refused_once(refused)
+        self.assertEqual((rollback.call_count, sleep.call_count), (1, 1))
+        self.assertEqual((order.state, order.send_attempted), ('failed', False))
+        self.assertIn('endUserInfo', order.error_message)
+        self.assertIn('endUserInfo', self._logs('license_order')[0].message)
+
+        order, rollback, _sleep = self._send_refused_once({'confirmationNumber': 'C-77'})
+        self.assertEqual(rollback.call_count, 1)
+        self.assertEqual((order.state, order.confirmation_number), ('sent', 'C-77'))
+        self.assertIn('confirmation C-77', self._logs('license_order')[0].message)
+
+    def test_answer_refused_every_time(self):
+        """Refused at every attempt: the error reaches the request (Odoo runs it again),
+        after 3 attempts."""
+        refused = M365IngramError('HTTP 400: Invalid Request Object', 400)
+        with self.assertRaises(pg_errors.SerializationFailure):
+            self._send_refused_once(refused, refusals=3)
