@@ -102,6 +102,7 @@
                         <group string="Order Checks">
                             <field name="require_relationship"/>
                             <field name="require_mca"/>
+                            <field name="line_end_user"/>
                         </group>
                     </group>
                     <notebook>

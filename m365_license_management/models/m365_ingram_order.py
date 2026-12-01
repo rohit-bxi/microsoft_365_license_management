@@ -434,6 +434,20 @@ class M365IngramOrder(models.Model):
         return {key: value[:END_USER_LIMITS[key]] if key in END_USER_LIMITS else value
                 for key, value in info.items() if value}
 
+    def _line_end_user_info(self):
+        """``endUserInfo`` of the lines (SAP ordering of Ingram Micro): the end user, and
+        the contact of the end user (the same person, as the billing and technical
+        contact of an end customer added in the Ingram Micro portal)."""
+        info = self._end_user_info()
+        if not info:
+            return []
+        contact = {key: info[key] for key in ('contact', 'email', 'phoneNumber')
+                   if info.get(key)}
+        entries = [dict(info, endUserType='endUser')]
+        if contact:
+            entries.append(dict(contact, endUserType='endUserContact'))
+        return entries
+
     def _end_customer_reference(self):
         """endCustomerOrderNumber: the customer reference, else the first label of the
         domain, at most 18 characters."""
@@ -469,6 +483,7 @@ class M365IngramOrder(models.Model):
         if header:
             body['vmfAdditionalAttributes'] = [attr._payload(self) for attr in header]
         line_attrs = account.vmf_attribute_ids.filtered(lambda a: a.level == 'line')
+        line_end_users = self._line_end_user_info() if account.line_end_user else []
         # Vendor required info of the plans: the tenant to create, or the existing tenant
         required = self._creation_required_info()
         for number, line in enumerate(self.line_ids, start=1):
@@ -488,6 +503,8 @@ class M365IngramOrder(models.Model):
             if line_attrs:
                 vals['vmfAdditionalAttributesLines'] = [attr._payload(self, line)
                                                         for attr in line_attrs]
+            if line_end_users:
+                vals['endUserInfo'] = line_end_users
             vals.update(self._vendor_info_line(line, required.get(plan.plan_id)))
             body['lines'].append(vals)
         return body

@@ -397,6 +397,16 @@ class TestM365Ingram(IngramCommon):
             'lines': [{'customerLineNumber': '1', 'quantity': 5, 'ingramPartNumber': 'MS-E3-M',
                        'vmfAdditionalAttributesLines': [
                            {'attributeName': 'planId', 'attributeValue': '438292'}],
+                       # SAP ordering: the end user and its contact on the line
+                       'endUserInfo': [
+                           {'endUserType': 'endUser', 'companyName': 'Contoso Ltd',
+                            'contact': 'Megan Bowen', 'addressLine1': '1 MG Road',
+                            'city': 'Bengaluru', 'postalCode': '560001',
+                            'countryCode': 'IN', 'phoneNumber': '+91 80 1234 5678',
+                            'email': 'megan@contoso.com'},
+                           {'endUserType': 'endUserContact', 'contact': 'Megan Bowen',
+                            'phoneNumber': '+91 80 1234 5678',
+                            'email': 'megan@contoso.com'}],
                        # The existing tenant receiving the licenses (no vendor required
                        # info returned: the fields known to Odoo)
                        'planid': '438292',
@@ -552,9 +562,16 @@ class TestM365Ingram(IngramCommon):
         fake = FakeIngram({('POST', ORDERS): {'confirmationNumber': 'C-EU'}})
         with patch(IM_PATH, side_effect=fake):
             order.with_user(self.admin).action_retry()
-        self.assertEqual(fake.bodies('POST', ORDERS)[0]['endUserInfo']['endUserId'],
-                         '0012345678')
+        body = fake.bodies('POST', ORDERS)[0]
+        self.assertEqual(body['endUserInfo']['endUserId'], '0012345678')
+        self.assertEqual(
+            [(e['endUserType'], e.get('endUserId')) for e in body['lines'][0]['endUserInfo']],
+            [('endUser', '0012345678'), ('endUserContact', None)])
         self.assertEqual(order.state, 'sent')
+        # Without the end user on the lines (option of the account)
+        self.account.line_end_user = False
+        with patch(IM_PATH, side_effect=FakeIngram()):
+            self.assertNotIn('endUserInfo', order._order_body()['lines'][0])
         # Refused with the ID: the ID is to check, not to ask for
         self.assertIn('check the ID with Ingram Micro', order._refusal_hint(str(refused)))
         self.assertEqual(order._refusal_hint('HTTP 400: Invalid part number.'),

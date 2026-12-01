@@ -147,6 +147,12 @@ class M365IngramAccount(models.Model):
         string="Require Customer Agreement", default=True,
         help="An order can be submitted only for tenants whose acceptance of the Microsoft "
              "Customer Agreement is recorded (who and when).")
+    line_end_user = fields.Boolean(
+        string="End User on the Order Lines", default=True,
+        help="Also send the end user and its contact on each order line (endUserInfo of "
+             "the lines, endUserType endUser and endUserContact), as the SAP ordering of "
+             "Ingram Micro expects, like the primary and billing contacts of an end "
+             "customer added in the Ingram Micro portal.")
     last_invoice_sync = fields.Datetime(string="Last Invoice Sync", readonly=True, copy=False)
     last_renewal_sync = fields.Datetime(string="Last Renewal Sync", readonly=True, copy=False)
     bill_to_address_id = fields.Char(string="Bill-to Address ID",
