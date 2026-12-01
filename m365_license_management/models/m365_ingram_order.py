@@ -706,18 +706,31 @@ class M365IngramOrder(models.Model):
         for order in orders:
             try:
                 found = order._find_at_ingram()
+            except M365IngramNoProduct as exc:
+                # The app cannot search the orders (not approved for the API product):
+                # never known, so the cut sending and the missing webhook are still told
+                _logger.info("License order %s not looked up: %s", order.name, exc)
+                found = None
             except M365IngramError as exc:
                 _logger.info("License order %s not looked up: %s", order.name, exc)
                 continue
             if order.state == 'confirmed':
-                statuses = {(o.get('orderStatus') or '').upper() for o in found} - {''}
+                statuses = {(o.get('orderStatus') or '').upper()
+                            for o in found or []} - {''}
                 if statuses and all('CANCEL' in st for st in statuses):
                     order._apply_found(found, _("hourly check"))
             elif found:
                 order._apply_found(found, _("found by the hourly check"))
             elif order.state == 'sending':
-                message = _("No answer of Ingram Micro was recorded and the order is not "
-                            "found at Ingram Micro. Retry looks for it again before sending.")
+                if found is None:
+                    message = _("No answer of Ingram Micro was recorded, and the app of the "
+                                "Ingram Micro account cannot search the orders. Retry sends "
+                                "the order again: Ingram Micro refuses a PO number it "
+                                "already received.")
+                else:
+                    message = _("No answer of Ingram Micro was recorded and the order is "
+                                "not found at Ingram Micro. Retry looks for it again before "
+                                "sending.")
                 order.write({'state': 'failed', 'error_message': message})
                 order._log('failed', message)
             elif (not order.followup_alert_sent
@@ -727,7 +740,10 @@ class M365IngramOrder(models.Model):
                     _("License order %s not confirmed", order.name),
                     _("Sent to Ingram Micro more than 24 hours ago, but no webhook arrived "
                       "and Ingram Micro does not find its PO number. Check the webhook of "
-                      "the Ingram Micro account."))
+                      "the Ingram Micro account.") if found is not None else
+                    _("Sent to Ingram Micro more than 24 hours ago, but no webhook arrived "
+                      "(the app of the Ingram Micro account cannot search the orders). "
+                      "Check the webhook of the Ingram Micro account."))
             self._commit()
 
     @api.model

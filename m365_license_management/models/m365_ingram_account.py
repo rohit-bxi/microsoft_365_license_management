@@ -375,10 +375,13 @@ class M365IngramAccount(models.Model):
                 continue
             if resp.status_code >= 400 and resp.status_code not in expect:
                 # The whole answer, for what the message leaves out (e.g. the trace ID
-                # Ingram Micro support asks for)
-                _logger.warning("Ingram Micro refused %s %s: HTTP %s %s", method, path,
-                                resp.status_code, (resp.text or '')[:4000])
-                error = M365IngramNoProduct if NO_API_PRODUCT in resp.text else M365IngramError
+                # Ingram Micro support asks for). An API product the app lacks is known
+                # and checked again every hour: not a warning each time
+                no_product = NO_API_PRODUCT in resp.text
+                _logger.log(logging.INFO if no_product else logging.WARNING,
+                            "Ingram Micro refused %s %s: HTTP %s %s", method, path,
+                            resp.status_code, (resp.text or '')[:4000])
+                error = M365IngramNoProduct if no_product else M365IngramError
                 raise error(self._format_error(resp), resp.status_code)
             try:
                 data = resp.json() if resp.content else {}

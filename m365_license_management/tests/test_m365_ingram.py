@@ -776,6 +776,33 @@ class TestM365IngramGaps(IngramCommon):
         self.assertEqual(confirmed.state, 'cancelled')
         self.assertEqual(recent.state, 'sent')
 
+    def test_follow_up_without_order_search(self):
+        """The app is not approved for the order search (UAT): the cut sending fails
+        and the missing webhook is told all the same."""
+        Order = self.env['m365.ingram.order']
+        now = fields.Datetime.now()
+        cut = self._submitted()
+        cut.write({'state': 'sending', 'send_attempted': True,
+                   'attempt_date': now - timedelta(minutes=20)})
+        lost = self._sent()
+        lost.sent_date = now - timedelta(hours=25)
+        waiting = self._sent()
+        waiting.sent_date = now - timedelta(hours=2)
+        confirmed = self._sent(['20-CC1'])
+        confirmed.confirmed_date = now - timedelta(hours=3)
+        no_product = M365IngramNoProduct('HTTP 401: no API product', 401)
+        with patch(IM_PATH, side_effect=no_product), \
+                patch(GRAPH_PATH, side_effect=FakeGraph({'/subscribedSkus': skus(10)})):
+            Order._cron_check_deliveries()
+        self.assertEqual((cut.state, cut.send_attempted), ('failed', True))
+        self.assertIn('cannot search the orders', cut.error_message)
+        self.assertEqual(lost.state, 'sent')
+        self.assertTrue(lost.followup_alert_sent)
+        self.assertIn('not confirmed', lost.sudo().activity_ids[:1].summary)
+        self.assertIn('cannot search the orders', lost.sudo().activity_ids[:1].note)
+        self.assertEqual((waiting.state, waiting.followup_alert_sent), ('sent', False))
+        self.assertEqual(confirmed.state, 'confirmed')
+
     def test_status_events(self):
         Event = self.env['m365.ingram.event']
 
