@@ -159,6 +159,11 @@ class M365IngramOrderTenant(models.Model):
         tenant = self.tenant_id
         if tenant.tenant_type != 'new':
             raise UserError(_("Only a new tenant is created by its order."))
+        if tenant.creation_channel == 'ingram_portal':
+            raise UserError(_(
+                "Tenant %s is created in the Ingram Micro portal, not by an order: set Create "
+                "Through to Ingram Micro API, with the First Order to create it with this "
+                "order.", tenant.name))
         if tenant.provision_state == 'done':
             raise UserError(_("Tenant %s is already created.", tenant.name))
         if tenant.provision_state == 'draft':
@@ -178,7 +183,9 @@ class M365IngramOrderTenant(models.Model):
         """Creation status of the tenant, from the status of the order creating it."""
         for order in self:
             tenant = order.tenant_id.sudo()
-            if tenant.tenant_type != 'new' or tenant.provision_state in (False, 'done'):
+            # A tenant created in the Ingram Micro portal does not follow an order
+            if (tenant.tenant_type != 'new' or tenant.provision_state in (False, 'done')
+                    or tenant.creation_channel == 'ingram_portal'):
                 continue
             if order.state in OPEN_STATES:
                 vals = {'provision_state': 'queued', 'provision_error': False}
@@ -465,11 +472,50 @@ class M365TenantIngramCreation(models.Model):
     ingram_creation_order_id = fields.Many2one(
         'm365.ingram.order', string="Creation Order", compute='_compute_ingram_creation_order',
         help="Ingram Micro order that creates the tenant.")
+    ingram_active_order_count = fields.Integer(
+        compute='_compute_ingram_creation_order',
+        help="License orders not cancelled nor rejected.")
 
     @api.depends('ingram_order_ids.state', 'ingram_order_ids.create_tenant')
     def _compute_ingram_creation_order(self):
         for rec in self:
             rec.ingram_creation_order_id = rec._ingram_creation_order()
+            rec.ingram_active_order_count = len(rec.ingram_order_ids.filtered(
+                lambda o: o.state not in ('cancelled', 'rejected')))
+
+    def write(self, vals):
+        res = super().write(vals)
+        if vals.get('creation_channel') == 'ingram_portal':
+            self._cancel_creation_orders()
+        return res
+
+    def _cancel_creation_orders(self):
+        """Orders creating the tenants, not sent to Ingram Micro, cancelled: a tenant of
+        the portal channel is created in the Ingram Micro portal, not by an order. An order
+        Ingram Micro may have received is refused instead: it may create a second tenant."""
+        for rec in self:
+            orders = rec.sudo().ingram_order_ids.filtered(
+                lambda o: o.create_tenant and o.state not in ('cancelled', 'rejected'))
+            received = orders.filtered(lambda o: o.send_attempted
+                                       or o.state not in ('draft', 'submitted', 'failed'))
+            if received:
+                raise UserError(_(
+                    "Ingram Micro may have received order %(order)s, which creates tenant "
+                    "%(tenant)s: it is not cancelled, so that Ingram Micro does not create a "
+                    "second tenant. Retry it with Create Through Ingram Micro API, with the "
+                    "First Order (Odoo looks for it at Ingram Micro first), or have Ingram "
+                    "Micro cancel it, before creating the tenant in the Ingram Micro portal.",
+                    order=received[0].name, tenant=rec.name))
+            for order in orders:
+                order.write({'state': 'cancelled'})
+                order.activity_unlink(['mail.mail_activity_data_todo'])
+                order.message_post(body=_(
+                    "Cancelled by %(user)s: tenant %(tenant)s is created in the Ingram Micro "
+                    "portal, not by this order.", user=self.env.user.name, tenant=rec.name))
+            if orders:
+                rec.sudo().message_post(body=_(
+                    "Order(s) %s cancelled: the tenant is created in the Ingram Micro portal.",
+                    ", ".join(orders.mapped('name'))))
 
     def _initial_domain_prefix(self):
         """Prefix of the .onmicrosoft.com domain of the tenant (``microsoft_domain``), read
@@ -719,6 +765,8 @@ class M365TenantIngramCreation(models.Model):
                               self.name))
         if self.provision_state not in ('ready', 'failed'):
             raise UserError(_("Check tenant %s first.", self.name))
+        # e.g. the order of a tenant moved from the API channel before 19.0.1.11.1
+        self._cancel_creation_orders()
         wizard = self.env['m365.tenant.portal.creation'].create({
             'tenant_id': self.id,
             'created_domain': (self.domain or '').split('.')[0],
@@ -733,6 +781,19 @@ class M365TenantIngramCreation(models.Model):
             'view_mode': 'form',
             'target': 'new',
         }
+
+    def _portal_creation_summary(self):
+        return _("Create %s in the Ingram Micro portal", self.name)
+
+    def _request_portal_creation(self, user):
+        """Creation asked by a portal user (Create of the customer portal): the
+        administrators create the tenant in the Ingram Micro portal (to-do)."""
+        self.ensure_one()
+        message = _("Creation requested on the portal by %s: create the tenant in the Ingram "
+                    "Micro portal (Create in Ingram Micro Portal).", user.name)
+        self._schedule_prov_activity(self._portal_creation_summary(), message)
+        self._message_log(body=message)
+        self._log('provision_tenant', 'info', "%s: %s" % (self.name, message), user=user)
 
     def _portal_created(self, domain=None, end_user_id=None):
         """The tenant was created in the Ingram Micro portal: Creating until its domain
@@ -773,6 +834,9 @@ class M365TenantIngramCreation(models.Model):
             message += " " + _("Ingram Micro End User ID: %s.", end_user_id)
         sudo.message_post(body=message)
         self._log('provision_tenant', 'info', "%s: %s" % (self.name, message))
+        # The request of the portal user is done
+        sudo.activity_ids.filtered(
+            lambda a: a.summary == sudo._portal_creation_summary()).unlink()
         self._trigger_creation_check()
         return True
 
@@ -811,8 +875,9 @@ class M365TenantIngramCreation(models.Model):
         tenants created"""
         created = self.browse()
         for rec in self.filtered(lambda t: t.provision_state == 'queued'):
-            order = rec.sudo()._ingram_creation_order()
-            if rec.creation_channel != 'ingram_portal' and order.state not in ACCEPTED_STATES:
+            portal = rec.creation_channel == 'ingram_portal'
+            order = rec.env['m365.ingram.order'] if portal else rec.sudo()._ingram_creation_order()
+            if not portal and order.state not in ACCEPTED_STATES:
                 continue
             tenant_guid = rec._lookup_tenant_id(rec.domain)
             if tenant_guid and rec._ingram_creation_done(tenant_guid, order):

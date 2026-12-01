@@ -300,10 +300,15 @@ class M365Tenant(models.Model):
         :return: the queued tenants
         """
         todo = self.filtered(lambda t: 'create' in t._portal_operations())
-        if todo:
-            todo._portal_as_admin().action_create()
+        # Channel "Ingram Micro Portal": a person of the partner creates the tenant there
+        in_portal = todo.filtered(lambda t: t.sudo().creation_channel == 'ingram_portal')
+        by_order = todo - in_portal
+        if by_order:
+            by_order._portal_as_admin().action_create()
             # The audit log of the creation names the portal user, not OdooBot
-            todo.sudo().write({'queued_by': self.env.uid})
+            by_order.sudo().write({'queued_by': self.env.uid})
+        for tenant in in_portal.sudo():
+            tenant._request_portal_creation(self.env.user)
         return todo
 
     def _portal_reset(self):

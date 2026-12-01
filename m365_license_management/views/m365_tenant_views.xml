@@ -69,7 +69,7 @@
                             groups="m365_license_management.group_m365_admin"/>
                     <button name="action_order_requested_subscriptions" type="object"
                             string="Order Subscriptions to Buy" class="btn-primary"
-                            invisible="tenant_type != 'new' or provision_state != 'done' or creation_channel != 'ingram_portal' or not requested_subscriptions or ingram_order_count"
+                            invisible="tenant_type != 'new' or provision_state != 'done' or creation_channel != 'ingram_portal' or not requested_subscriptions or ingram_active_order_count"
                             groups="m365_license_management.group_m365_admin"/>
                     <button name="action_create" type="object" string="Retry" class="btn-primary"
                             invisible="tenant_type != 'new' or provision_state != 'failed' or creation_channel == 'ingram_portal'"
@@ -175,7 +175,7 @@
                         Ingram Micro gives the initial admin user.
                     </div>
                     <div class="alert alert-info" role="alert"
-                         invisible="provision_state != 'done' or creation_channel != 'ingram_portal' or not requested_subscriptions or ingram_order_count">
+                         invisible="provision_state != 'done' or creation_channel != 'ingram_portal' or not requested_subscriptions or ingram_active_order_count">
                         The tenant exists. Press <b>Order Subscriptions to Buy</b> to order them
                         from Ingram Micro for this tenant (approval needed), or let the
                         provisioning order them.
@@ -231,7 +231,7 @@
                                            readonly="provision_state in ('queued', 'done')"/>
                                     <field name="requested_subscriptions"
                                            required="tenant_type == 'new' and provision_state == 'draft' and creation_channel == 'ingram'"
-                                           readonly="provision_state == 'queued' or (provision_state == 'done' and (creation_channel == 'ingram' or ingram_order_count))"
+                                           readonly="provision_state == 'queued' or (provision_state == 'done' and (creation_channel == 'ingram' or ingram_active_order_count))"
                                            placeholder="Microsoft 365 Business Basic = 10"/>
                                     <field name="mca_accepted" readonly="provision_state in ('queued', 'done')"/>
                                     <field name="mca_first_name" invisible="not mca_accepted"

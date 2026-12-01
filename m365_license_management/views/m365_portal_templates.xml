@@ -175,8 +175,15 @@
             </div>
             -->
             <div t-if="tenant.provision_state == 'ready' and not tenant.portal_job" class="alert alert-success" role="status">
-                The data and the domain are valid. <b>Create in Microsoft 365</b> orders the
-                Subscriptions to Buy from Ingram Micro, which creates the tenant.
+                The data and the domain are valid.
+                <t t-if="tenant.sudo().creation_channel == 'ingram_portal'">
+                    <b>Create in Microsoft 365</b> asks our team to create the tenant through
+                    Ingram Micro; the Subscriptions to Buy are ordered once it exists.
+                </t>
+                <t t-else="">
+                    <b>Create in Microsoft 365</b> orders the Subscriptions to Buy from Ingram
+                    Micro, which creates the tenant.
+                </t>
             </div>
             <div t-if="tenant.provision_state == 'queued'" class="alert alert-info" role="status">
                 Ingram Micro is creating the tenant. It appears here as created once its domain

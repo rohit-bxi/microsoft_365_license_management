@@ -272,10 +272,22 @@ the tenant (type New) uses the channel **Ingram Micro Portal, then Subscriptions
    **Back to Ready** if it was not created after all.
 6. **Order Subscriptions to Buy** (or the Subscriptions step of the provisioning): an
    order for the existing tenant (`tenant_preference` existing), approved as any order.
+   The provisioning orders them only once the tenant is *Created*.
+
+Tenants added on the customer portal: their **Create in Microsoft 365** sends the
+administrators a to-do *Create <tenant> in the Ingram Micro portal* (steps 3-4 above),
+removed once the tenant is created there. The to-dos of the automatic provisioning follow
+the steps: updated with the latest reason, removed when the step needs nobody any more.
 
 The other channel, **Ingram Micro API, with the First Order**, creates the tenant with the
 order of its Subscriptions to Buy. The default channel of new tenants is the system
 parameter `m365.tenant_creation_channel` (`ingram_portal` or `ingram`).
+
+A tenant moved to the portal channel after its creation order failed: the order is
+cancelled automatically (on the change of *Create Through*, or by **Create in Ingram Micro
+Portal**), and an order creating the tenant cannot be sent any more. An order Ingram Micro
+may have received (its sending was cut) is not cancelled, to avoid a second tenant: Retry
+it on the API channel, or have Ingram Micro cancel it, before using the portal.
 
 ## 8. Customer file (Bulk Import Tenant, type New)
 

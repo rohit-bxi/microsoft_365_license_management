@@ -315,6 +315,36 @@ class TestM365Portal(M365PortalCase):
                                                  ('action', '=', 'test_connection')])
         self.assertEqual((log.status, log.user_id), ('success', self.owner))
 
+    def test_new_tenant_portal_channel(self):
+        """Channel Ingram Micro Portal (the default): Create asks the administrators to
+        create the tenant in the Ingram Micro portal (to-do); nothing is ordered."""
+        new_test_user(self.env, 'm365_portal_admin', groups=ADMIN_GROUP)
+        self.env['ir.config_parameter'].set_param('m365.tenant_creation_channel',
+                                                  'ingram_portal')
+        Tenant = self._portal()
+        vals, _errors, _others = Tenant._portal_form_values('new', NEW)
+        tenant = Tenant._portal_create([dict(vals, tenant_type='new')])
+        self.assertEqual(tenant.creation_channel, 'ingram_portal')
+        with patch(LOOKUP, return_value=False):
+            tenant._portal_check()
+        self.assertEqual(tenant.provision_state, 'ready')
+        fake = FakeIngram()
+        with patch(IM_PATH, side_effect=fake):
+            self.assertEqual(tenant._portal_create_in_microsoft(), tenant)
+            tenant._portal_create_in_microsoft()  # asked twice: one to-do per person
+        self.assertEqual(tenant.provision_state, 'ready')
+        self.assertFalse(fake.calls or tenant.sudo().ingram_order_ids)
+        summary = 'Create Portal Adatum in the Ingram Micro portal'
+        todos = tenant.sudo().activity_ids.filtered(lambda a: a.summary == summary)
+        self.assertTrue(todos)
+        self.assertEqual(len(todos), len(set(todos.mapped('user_id'))))
+        self.assertIn('requested on the portal by %s' % self.owner.name, todos[0].note)
+        # Created in the portal by an administrator: the request is done
+        tenant.sudo()._portal_created()
+        self.assertEqual(tenant.provision_state, 'queued')
+        self.assertFalse(tenant.sudo().activity_ids.filtered(lambda a: a.summary == summary))
+        self.assertEqual(tenant._portal_operations(), set())
+
     def test_failed_creation(self):
         Tenant = self._portal()
         vals, _errors, _others = Tenant._portal_form_values('new', NEW)
@@ -502,6 +532,23 @@ class TestM365PortalHttp(HttpCase, M365PortalCase):
             self.env['m365.tenant']._cron_provision_tenants()
         self.assertEqual((tenant.provision_state, tenant.tenant_id), ('done', TENANT_3))
         self.assertEqual(self._open(tenant._portal_url()).status_code, 200)
+
+    def test_new_tenant_portal_channel(self):
+        """Create of a tenant of the channel Ingram Micro Portal: a request, said so."""
+        self.env['ir.config_parameter'].set_param('m365.tenant_creation_channel',
+                                                  'ingram_portal')
+        self._login()
+        with patch(LOOKUP, return_value=False):
+            self._post(URL + '/new', dict(NEW, tenant_type='new'))
+        tenant = self._tenants()
+        self.assertIn('asks our team to create the tenant', self._open(tenant._portal_url()).text)
+        resp = self._post(tenant._portal_url('/create'))
+        self.assertRedirect(resp, tenant._portal_url())
+        self.assertEqual(tenant.provision_state, 'ready')
+        self.assertIn('Request sent', self._open(tenant._portal_url()).text)
+        # Several at once: no error page
+        resp = self._post(URL + '/batch', {'operation': 'create', 'tenant_ids': [tenant.id]})
+        self.assertRedirect(resp, URL)
 
     def test_edit_new_tenant(self):
         self._login()

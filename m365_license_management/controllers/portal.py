@@ -102,8 +102,17 @@ class M365TenantPortal(CustomerPortal):
                                             "again."), 'warning')
             return self._m365_message(_("Changes saved."))
         if step == 'create':
-            return self._m365_message(_("The tenant is being created in Microsoft 365. This "
-                                        "takes about a minute."), 'info')
+            if tenant.provision_state == 'failed':
+                return self._m365_message(_("The creation in Microsoft 365 failed: see the "
+                                            "error below."), 'danger')
+            if tenant.provision_state == 'ready':  # channel Ingram Micro Portal
+                return self._m365_message(_("Request sent: our team creates the tenant "
+                                            "through Ingram Micro. It shows as Creating, then "
+                                            "Created once it exists in Microsoft 365."),
+                                          'info')
+            return self._m365_message(_("Ingram Micro is creating the tenant. It shows as "
+                                        "Created once it exists in Microsoft 365 (checked "
+                                        "every hour)."), 'info')
         if step == 'test':
             log = self._m365_last_test(tenant)
             if tenant.state == 'connected' and log.status == 'success':
@@ -213,8 +222,9 @@ class M365TenantPortal(CustomerPortal):
             }[operation], 'warning')
         elif operation == 'create':
             todo._portal_create_in_microsoft()
-            self._m365_message(_("%s tenant(s) are being created in Microsoft 365. This "
-                                 "takes about a minute per tenant.", len(todo)), 'info')
+            self._m365_message(_("%s tenant(s) sent for creation through Ingram Micro. They "
+                                 "show as Created once they exist in Microsoft 365.",
+                                 len(todo)), 'info')
         else:
             todo._portal_queue(operation)
             if operation == 'check':

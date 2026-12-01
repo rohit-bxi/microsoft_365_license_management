@@ -26,7 +26,7 @@ from datetime import timedelta
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
-from odoo.tools import config
+from odoo.tools import config, html2plaintext
 
 from .m365_tenant import M365GraphError
 
@@ -45,7 +45,9 @@ STEP_NEEDS = {
     'prov_relationship': ('prov_tenant',),
     'prov_connection': ('prov_tenant',),
     'prov_domains': ('prov_connection',),
-    'prov_subscriptions': ('prov_agreement', 'prov_relationship'),
+    # The tenant first: the order of a tenant not created yet is refused ("Create the tenant
+    # in Microsoft 365 first"); the API channel orders them with the tenant (Tenant step)
+    'prov_subscriptions': ('prov_tenant', 'prov_agreement', 'prov_relationship'),
     'prov_users': ('prov_connection',),
     'prov_licenses': ('prov_users',),
     'prov_verification': ('prov_licenses',),
@@ -927,6 +929,32 @@ class M365TenantProvisioning(models.Model):
             self.sudo().activity_schedule('mail.mail_activity_data_todo', user_id=user.id,
                                           summary=summary, note=note)
 
+    def _prov_step_summary(self, step):
+        return _("Provisioning of %(tenant)s: %(step)s needs action", tenant=self.name,
+                 step=self._step_label(step))
+
+    def _sync_prov_activities(self, actions):
+        """To-dos of the steps a person must act on, with their latest reason; the to-dos
+        of the other steps are removed (e.g. "Ingram Micro refused the order" once the
+        tenant is created another way).
+
+        :param actions: {step: message} of the steps needing action
+        """
+        self.ensure_one()
+        activities = self.sudo().activity_ids
+        # Split first: the to-dos of a step are removed while the others are looked at
+        by_step = {step: activities.filtered(
+            lambda a, summary=self._prov_step_summary(step): a.summary == summary)
+            for step in STEPS}
+        for step, todo in by_step.items():
+            if step not in actions:
+                todo.unlink()
+            elif not todo:
+                self._schedule_prov_activity(self._prov_step_summary(step), actions[step])
+            else:
+                todo.filtered(lambda a: html2plaintext(a.note or '').strip()
+                              != actions[step].strip()).write({'note': actions[step]})
+
     def _auto_stop(self, message):
         """Stop the automatic run: a person must act."""
         self.ensure_one()
@@ -990,6 +1018,7 @@ class M365TenantProvisioning(models.Model):
                                'prov_error': False, 'prov_attempts': 0, 'prov_next_run': False,
                                'prov_last_run': now})
             self._log('auto_provision', 'success', _("Provisioning complete."), user=user)
+            self._sync_prov_activities({})
             return True
         self.sudo().write({
             'prov_waiting': "\n".join("%s: %s" % (self._step_label(s), message)
@@ -999,11 +1028,9 @@ class M365TenantProvisioning(models.Model):
                                     else AUTO_WAIT),
         })
         # A person must act: tell the administrator (one to-do per step while it is open)
-        for step_name, status in statuses.items():
-            if status == 'action':
-                self._schedule_prov_activity(
-                    _("Provisioning of %(tenant)s: %(step)s needs action", tenant=self.name,
-                      step=self._step_label(step_name)), waiting[step_name])
+        self._sync_prov_activities({step_name: waiting[step_name]
+                                    for step_name, status in statuses.items()
+                                    if status == 'action'})
         return True
 
     @api.model

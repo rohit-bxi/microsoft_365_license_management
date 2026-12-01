@@ -547,6 +547,89 @@ class TestM365IngramTenant(IngramCommon):
         self.assertNotEqual(second, order)
         self.assertEqual((second.state, self.new.provision_state), ('sent', 'queued'))
 
+    def _refused_order(self):
+        """Check, then the order creating the tenant refused by Ingram Micro (HTTP 400)."""
+        self._check()
+        fake = self._fake()
+        fake.routes[('POST', ORDERS)] = M365IngramError('HTTP 400: endUserInfo', 400)
+        self._create(fake)
+        order = self.new.ingram_creation_order_id
+        self.assertEqual((order.state, order.send_attempted), ('failed', False))
+        return order
+
+    def test_portal_channel_cancels_creation_order(self):
+        """Moved to the Ingram Micro portal channel, the tenant's creation order refused by
+        Ingram Micro is cancelled; one Ingram Micro may have received is not."""
+        order = self._refused_order()
+        self.assertEqual(self.new.ingram_active_order_count, 1)
+        self.new.with_user(self.admin).creation_channel = 'ingram_portal'
+        self.assertEqual(order.state, 'cancelled')
+        self.assertIn('is created in the Ingram Micro portal, not by this order',
+                      ' '.join(order.message_ids.mapped('body')))
+        self.assertIn('%s cancelled' % order.name,
+                      ' '.join(self.new.message_ids.mapped('body')))
+        # Checked again, not set to Failed by the cancelled order
+        self.assertEqual(self.new.provision_state, 'draft')
+        self.assertFalse(self.new.ingram_creation_order_id)
+        self.assertEqual((self.new.ingram_order_count, self.new.ingram_active_order_count),
+                         (1, 0))
+        # No order creates a tenant of the portal channel
+        order.with_user(self.admin).action_reset_draft()
+        with self.assertRaisesRegex(UserError, 'not by an order'):
+            order.with_user(self.admin).action_submit()
+
+        # Ingram Micro may have received it (sending cut): kept, the portal refused
+        order.write({'state': 'failed', 'send_attempted': True})
+        with patch(LOOKUP, return_value=False), patch(IM_PATH, side_effect=FakeIngram()):
+            self.new.with_user(self.admin).action_check()
+        self.assertEqual(self.new.provision_state, 'ready')
+        with self.assertRaisesRegex(UserError, 'may have received order %s' % order.name):
+            self.new.with_user(self.admin).action_create_in_portal()
+        self.new.with_user(self.admin).creation_channel = 'ingram'
+        with self.assertRaisesRegex(UserError, 'may have received order %s' % order.name):
+            self.new.with_user(self.admin).creation_channel = 'ingram_portal'
+        self.assertEqual(order.state, 'failed')
+
+    def test_order_left_by_the_api_channel(self):
+        """As vijaytest on UAT: moved to the portal channel before 19.0.1.11.1 and created
+        in the portal while its refused creation order stayed Failed. The order does not
+        change the tenant, cannot be sent and does not stop the Subscriptions to Buy."""
+        order = self._refused_order()
+        self.env.flush_all()
+        self.env.cr.execute("UPDATE m365_tenant SET creation_channel = 'ingram_portal' "
+                            "WHERE id = %s", [self.new.id])
+        self.env.invalidate_all()
+        tenant = self.new.with_user(self.admin)
+        tenant._portal_created()
+        self.assertEqual((self.new.provision_state, order.state), ('queued', 'failed'))
+        with self.assertRaisesRegex(UserError, 'not by an order'):
+            order.with_user(self.admin).action_retry()
+        order.with_user(self.admin).action_cancel()
+        self.assertEqual(self.new.provision_state, 'queued')  # not Failed by the order
+        with patch(LOOKUP, return_value=GUID_NEW):
+            self.env['m365.tenant']._cron_provision_tenants()
+        self.assertEqual(self.new.provision_state, 'done')
+        bodies = ' '.join(self.new.message_ids.mapped('body'))
+        self.assertIn('Tenant created in Microsoft 365 in the Ingram Micro portal', bodies)
+        self.assertNotIn('(order %s)' % order.name, bodies)
+        # Then the Subscriptions to Buy: a new order, not the cancelled one
+        self.assertEqual(self.new.ingram_active_order_count, 0)
+        action = tenant.action_order_requested_subscriptions()
+        new_order = self.env['m365.ingram.order'].browse(action['res_id'])
+        self.assertNotEqual(new_order, order)
+        self.assertEqual((new_order.state, new_order.create_tenant), ('submitted', False))
+
+    def test_create_in_portal_cancels_creation_order(self):
+        """Create in Ingram Micro Portal cancels a creation order left by the API channel."""
+        order = self._refused_order()
+        self.env.flush_all()
+        self.env.cr.execute("UPDATE m365_tenant SET creation_channel = 'ingram_portal' "
+                            "WHERE id = %s", [self.new.id])
+        self.env.invalidate_all()
+        action = self.new.with_user(self.admin).action_create_in_portal()
+        self.assertEqual(action['res_model'], 'm365.tenant.portal.creation')
+        self.assertEqual((order.state, self.new.provision_state), ('cancelled', 'failed'))
+
     def test_order_checks(self):
         Order = self.env['m365.ingram.order'].with_user(self.admin)
         line = [(0, 0, {'plan_id': self.plan.id, 'quantity': 1})]
@@ -777,3 +860,30 @@ class TestM365IngramPortalCreation(IngramCommon):
             self.assertEqual(tenant._prov_run_tenant(interactive=False)[0], 'progress')
         self.assertEqual(self.new.provision_state, 'done')
         self.assertFalse(self.new.ingram_order_ids)  # ordered by the Subscriptions step
+
+    def test_auto_provisioning_waits_for_the_tenant(self):
+        """The automatic run orders the Subscriptions to Buy once the tenant exists, not
+        while it is created in the portal (refused: "Create the tenant in Microsoft 365
+        first", which stopped the run); its to-dos follow the steps."""
+        self.account.require_relationship = False  # the Subscriptions step needs only these
+        self.new.requested_subscriptions = 'Microsoft 365 E3 (NCE COM MTH) = 5'
+        self._check()
+        self.new.sudo().write({'auto_provision': True, 'prov_user_id': self.admin.id})
+        todo = 'Provisioning of Fabrikam: Tenant needs action'
+
+        def run(found=False):
+            with patch(LOOKUP, return_value=found), patch(IM_PATH, side_effect=FakeIngram()):
+                self.new._auto_provision_run()
+            self.assertTrue(self.new.auto_provision, self.new.prov_error)
+            return self.new.activity_ids.mapped('summary')
+
+        self.assertIn(todo, run())  # a person creates it in the portal
+        self.assertFalse(self.new.ingram_order_ids)
+        self.new.with_user(self.admin)._portal_created()
+        self.assertNotIn(todo, run())  # waiting for Microsoft 365: to-do removed
+        self.assertFalse(self.new.ingram_order_ids)
+        summaries = run(found=GUID_NEW)
+        order = self.new.ingram_order_ids
+        self.assertEqual((self.new.provision_state, order.state, order.create_tenant),
+                         ('done', 'submitted', False))
+        self.assertIn('Provisioning of Fabrikam: Subscriptions needs action', summaries)
