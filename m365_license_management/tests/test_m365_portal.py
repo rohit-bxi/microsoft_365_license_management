@@ -95,6 +95,8 @@ class M365PortalCase(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # New tenants created with their first order (API channel), as before the portal channel
+        cls.env['ir.config_parameter'].set_param('m365.tenant_creation_channel', 'ingram')
         # The account of the portal is the first one: no other account in the test
         cls.env['m365.partner.account'].search([]).write({'active': False})
         cls.account = cls.env['m365.partner.account'].create({

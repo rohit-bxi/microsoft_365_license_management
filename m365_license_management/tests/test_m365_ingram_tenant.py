@@ -128,13 +128,19 @@ class TestM365IngramTenant(IngramCommon):
     # Channel and check
     # ------------------------------------------------------------------
     def test_channel(self):
-        """Partner Center is disabled: every new tenant is created by Ingram Micro."""
-        self.assertEqual(self.new.creation_channel, 'ingram')
+        """Partner Center is disabled: every new tenant is created through Ingram Micro,
+        in its portal by default (system parameter m365.tenant_creation_channel)."""
+        self.assertEqual(self.new.creation_channel, 'ingram')  # parameter of the tests
         self.assertEqual(self.new._purchase_channel(), 'ingram')
         Tenant = self.env['m365.tenant']
         self.assertEqual(Tenant.default_get(['creation_channel'])['creation_channel'], 'ingram')
-        self.assertEqual(Tenant._fields['creation_channel'].selection,
-                         [('ingram', 'Ingram Micro')])
+        self.assertEqual([key for key, _label in Tenant._fields['creation_channel'].selection],
+                         ['ingram_portal', 'ingram'])
+        Param = self.env['ir.config_parameter']
+        for value, expected in (('ingram_portal', 'ingram_portal'), ('', 'ingram_portal'),
+                                ('unknown', 'ingram_portal'), ('ingram', 'ingram')):
+            Param.set_param('m365.tenant_creation_channel', value)
+            self.assertEqual(Tenant._default_creation_channel(), expected, value)
         # Neither culture / language nor a Partner Center account are needed
         self.assertFalse(self.new.culture or self.new.partner_account_id)
         # Even with a Partner Center account buying through Partner Center
@@ -610,3 +616,164 @@ class TestM365IngramTenant(IngramCommon):
         self.assertEqual(status, 'action')
         self.assertIn('Ingram Micro refused the order', message)
         self.assertEqual(len(fake.bodies('POST', ORDERS)), 1)
+
+
+@tagged('post_install', '-at_install')
+class TestM365IngramPortalCreation(IngramCommon):
+    """New tenant created alone in the Ingram Micro portal, then its Subscriptions to Buy
+    ordered for the existing tenant (19.0.1.11.0)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.customer = cls.env['customer.customer'].create({
+            'name': 'Fabrikam Group', 'vat': '29AAAFG0000A1Z1'})
+        cls.new = cls.env['m365.tenant'].create({
+            'name': 'Fabrikam', 'tenant_type': 'new', 'creation_channel': 'ingram_portal',
+            'domain': 'fabrikam', 'tenant_customer_id': cls.customer.id,
+            'contact_first_name': 'Alex', 'contact_last_name': 'Wilber',
+            'contact_email': 'alex@fabrikam.com', 'contact_phone': '+91 80 5555 0100',
+            'address_line1': '2 Residency Road', 'city': 'Bengaluru', 'address_state': 'KA',
+            'postal_code': '560025', 'country_id': cls.env.ref('base.in').id,
+            'mca_accepted': True, 'mca_first_name': 'Alex', 'mca_last_name': 'Wilber',
+            'mca_email': 'alex@fabrikam.com', 'mca_date': fields.Date.to_date('2026-11-10'),
+        })
+
+    def _check(self, used=False):
+        """Check; :return: the mock of the Ingram Micro API (never called)."""
+        with patch(LOOKUP, return_value=used), \
+                patch(IM_PATH, side_effect=FakeIngram()) as call:
+            self.new.with_user(self.admin).action_check()
+        return call
+
+    def _wizard(self):
+        action = self.new.with_user(self.admin).action_create()
+        self.assertEqual(action['res_model'], 'm365.tenant.portal.creation')
+        return self.env['m365.tenant.portal.creation'].with_user(self.admin).browse(
+            action['res_id'])
+
+    def test_default_channel(self):
+        """Without the system parameter, new tenants are created in the Ingram Micro
+        portal."""
+        self.env['ir.config_parameter'].set_param('m365.tenant_creation_channel', False)
+        tenant = self.env['m365.tenant'].create({'name': 'Northwind', 'tenant_type': 'new',
+                                                 'domain': 'northwind'})
+        self.assertEqual(tenant.creation_channel, 'ingram_portal')
+
+    def test_check_without_subscriptions(self):
+        """Check needs no Subscriptions to Buy and calls no Ingram Micro API; the Tax ID is
+        required where Microsoft requires it (India); Subscriptions to Buy entered must be
+        in the catalog."""
+        call = self._check()
+        self.assertEqual((self.new.provision_state, self.new.provision_error), ('ready', False))
+        self.assertFalse(call.called)
+        self.assertEqual(self.new.prov_tenant, 'action')  # a person creates it in the portal
+        self.customer.vat = False
+        self._check()
+        self.assertEqual(self.new.provision_state, 'draft')
+        self.assertIn('Customer Tax ID is required for India', self.new.provision_error)
+        self.customer.vat = '29AAAFG0000A1Z1'
+        self.new.requested_subscriptions = 'Unknown Plan = 2'
+        self._check()
+        self.assertIn('Plan "Unknown Plan" not found', self.new.provision_error)
+        self.new.requested_subscriptions = 'Microsoft 365 E3 (NCE COM MTH) = 5'
+        self._check(used=GUID_NEW)
+        self.assertIn('already used in Microsoft 365', self.new.provision_error)
+
+    def test_portal_creation_then_subscriptions(self):
+        self.new.requested_subscriptions = 'Microsoft 365 E3 (NCE COM MTH) = 5'
+        self._check()
+        wizard = self._wizard()
+        # What to enter in the portal, in the formats Microsoft accepts
+        self.assertRecordValues(wizard, [{
+            'company_name': 'Fabrikam Group', 'domain_prefix': 'fabrikam', 'culture': 'en-IN',
+            'contact_phone': '8055550100', 'tax_id': '29AAAFG0000A1Z1', 'state': 'KA',
+            'mca_date': '11-10-2026', 'country': 'India (IN)', 'created_domain': 'fabrikam',
+            'end_user_id': False, 'confirmed': False,
+        }])
+        with self.assertRaisesRegex(UserError, 'tick Created in the Ingram Micro Portal'):
+            wizard.action_confirm()
+        wizard.write({'confirmed': True, 'end_user_id': '00123456789'})
+        with self.assertRaisesRegex(UserError, '10 characters at most'):
+            wizard.action_confirm()
+        # Created with another name; the portal shows the End User ID of the customer
+        wizard.write({'created_domain': 'Fabrikam2', 'end_user_id': ' 0012345678 '})
+        self.assertEqual(wizard.action_confirm(), {'type': 'ir.actions.act_window_close'})
+        self.assertEqual((self.new.provision_state, self.new.domain),
+                         ('queued', 'fabrikam2.onmicrosoft.com'))
+        self.assertEqual(self.customer.ingram_end_user_id, '0012345678')
+        self.assertFalse(self.new.ingram_order_ids)  # no order to create it
+        self.assertIn('Created in the Ingram Micro portal',
+                      self._logs('provision_tenant', self.new)[0].message)
+
+        # Not in Microsoft 365 yet, then found: Created, Ingram Micro its indirect provider
+        with patch(LOOKUP, return_value=False):
+            action = self.new.with_user(self.admin).action_check_ingram_creation()
+        self.assertIn('does not exist in Microsoft 365 yet', action['params']['message'])
+        with patch(LOOKUP, return_value=GUID_NEW) as lookup:
+            self.env['m365.tenant']._cron_provision_tenants()
+        self.assertEqual(lookup.call_args.args, ('fabrikam2.onmicrosoft.com',))
+        self.assertRecordValues(self.new, [{'provision_state': 'done', 'tenant_id': GUID_NEW,
+                                            'ingram_relationship': True}])
+        self.assertIn('in the Ingram Micro portal', ' '.join(self.new.message_ids.mapped('body')))
+
+        # Then the Subscriptions to Buy: an order for the existing tenant, approved
+        action = self.new.with_user(self.admin).action_order_requested_subscriptions()
+        order = self.env['m365.ingram.order'].browse(action['res_id'])
+        self.assertEqual((order.state, order.create_tenant), ('submitted', False))
+        info = copy.deepcopy(REQUIRED_INFO)  # existing tenant, as asked in India (Dec 2026)
+        info[0]['vriAdditionalAttributes'][0]['additionalAttributes'][1]['choices'][1][
+            'choices'] += [sub('partner_on_record_attestation_accepted', 'attestation_accepted'),
+                           sub('special_qualifications', 'None,StateOwnedEntity')]
+        fake = FakeIngram({('POST', VRI): info,
+                           ('POST', ORDERS): {'confirmationNumber': 'C-2001'}})
+        with patch(IM_PATH, side_effect=fake):
+            order.with_user(self.admin).action_approve()
+        self.assertEqual(order.state, 'sent', order.error_message)
+        body = fake.bodies('POST', ORDERS)[0]
+        self.assertEqual(body['endUserInfo']['endUserId'], '0012345678')
+        values = attributes(body)
+        self.assertEqual(
+            {k: values[k] for k in ('tenant_preference', 'microsoft_domain', 'relationship_url',
+                                    'partner_on_record_attestation_accepted',
+                                    'special_qualifications')},
+            {'tenant_preference': 'existing', 'microsoft_domain': 'fabrikam2',
+             'relationship_url': 'no',
+             'partner_on_record_attestation_accepted': 'attestation_accepted',
+             'special_qualifications': 'None'})
+        # Pressed again: the order, not a second one
+        action = self.new.with_user(self.admin).action_order_requested_subscriptions()
+        self.assertEqual(action['res_model'], 'm365.ingram.order')
+        self.assertEqual(len(self.new.ingram_order_ids), 1)
+
+    def test_back_to_ready_and_errors(self):
+        self._check()
+        with self.assertRaisesRegex(UserError, 'Create tenant Fabrikam first'):
+            self.new.with_user(self.admin).action_order_requested_subscriptions()
+        with self.assertRaisesRegex(UserError, 'is not valid'):
+            self.new.with_user(self.admin)._portal_created('fab_rikam')
+        self.new.tenant_customer_id = False
+        with self.assertRaisesRegex(UserError, 'Link tenant Fabrikam to a tenant customer'):
+            self.new.with_user(self.admin)._portal_created(end_user_id='0012345678')
+        self.new.with_user(self.admin)._portal_created()
+        self.assertEqual(self.new.provision_state, 'queued')
+        self.new.with_user(self.admin).action_portal_back_to_ready()
+        self.assertEqual(self.new.provision_state, 'ready')
+
+    def test_provisioning_step(self):
+        """Next Step: Check, then a person creates the tenant in the portal (the wizard
+        opens), then it is waited for in Microsoft 365."""
+        self.new.requested_subscriptions = 'Microsoft 365 E3 (NCE COM MTH) = 5'
+        tenant = self.new.with_user(self.admin)
+        with patch(LOOKUP, return_value=False), patch(IM_PATH, side_effect=FakeIngram()):
+            status, message, action = tenant._prov_run_tenant(interactive=True)
+        self.assertEqual((status, action['res_model']), ('action', 'm365.tenant.portal.creation'))
+        self.assertIn('in the Ingram Micro portal', message)
+        self.assertEqual(tenant._prov_run_tenant(interactive=False)[0], 'action')
+        tenant._portal_created()
+        with patch(LOOKUP, return_value=False):
+            self.assertEqual(tenant._prov_run_tenant(interactive=False)[0], 'waiting')
+        with patch(LOOKUP, return_value=GUID_NEW):
+            self.assertEqual(tenant._prov_run_tenant(interactive=False)[0], 'progress')
+        self.assertEqual(self.new.provision_state, 'done')
+        self.assertFalse(self.new.ingram_order_ids)  # ordered by the Subscriptions step

@@ -32,6 +32,8 @@ class TestM365TenantCreation(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # New tenants created with their first order (API channel), as before the portal channel
+        cls.env['ir.config_parameter'].set_param('m365.tenant_creation_channel', 'ingram')
         cls.account = cls.env['m365.partner.account'].create({
             'name': 'BXI CSP', 'partner_tenant_id': 'partner.onmicrosoft.com',
             'client_id': 'pc-app', 'client_secret': 'pc-secret', 'default_culture': 'en-IN',

@@ -65,3 +65,4 @@ access_m365_pending_user_user,m365.tenant.pending.user user,model_m365_tenant_pe
 access_m365_pending_user_admin,m365.tenant.pending.user admin,model_m365_tenant_pending_user,m365_license_management.group_m365_admin,1,1,1,1
 access_m365_ingram_plan_term_user,m365.ingram.plan.term user,model_m365_ingram_plan_term,m365_license_management.group_m365_user,1,0,0,0
 access_m365_ingram_plan_term_admin,m365.ingram.plan.term admin,model_m365_ingram_plan_term,m365_license_management.group_m365_admin,1,1,1,1
+access_m365_tenant_portal_creation,m365.tenant.portal.creation admin,model_m365_tenant_portal_creation,m365_license_management.group_m365_admin,1,1,1,1

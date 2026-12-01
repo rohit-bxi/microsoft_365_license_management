@@ -90,6 +90,8 @@ class M365Common(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # New tenants created with their first order (API channel), as before the portal channel
+        cls.env['ir.config_parameter'].set_param('m365.tenant_creation_channel', 'ingram')
         cls.tenant = cls.env['m365.tenant'].create({
             'name': 'Contoso', 'domain': 'contoso.com', 'tenant_id': 'tid-contoso',
             'client_id': 'cid', 'client_secret': 'secret', 'state': 'connected',

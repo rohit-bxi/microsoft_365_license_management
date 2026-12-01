@@ -446,7 +446,11 @@ class TestM365Ingram(IngramCommon):
                            {'attributeName': 'MCA_Agreement_Acceptance',
                             'attributeValue': 'yes'},
                            {'attributeName': 'microsoft_domain', 'attributeValue': 'contoso'},
-                           {'attributeName': 'relationship_url', 'attributeValue': 'no'}]}]}],
+                           {'attributeName': 'relationship_url', 'attributeValue': 'no'},
+                           {'attributeName': 'partner_on_record_attestation_accepted',
+                            'attributeValue': 'attestation_accepted'},
+                           {'attributeName': 'special_qualifications',
+                            'attributeValue': 'None'}]}]}],
         }])
 
         # Ingram Micro created the order: webhook

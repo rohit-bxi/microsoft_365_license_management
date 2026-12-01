@@ -196,6 +196,8 @@ Prerequisites at Ingram (developer.ingrammicro.com, *Xvantage Integrations API P
 | Vendor, Catalog Type | `Microsoft`, `IM::subscription` (empty: not sent) |
 | Default Plan, Default Subscription Period | After Synchronise Catalog: e.g. *Microsoft 365 Business Basic (no Teams) (NCE COM MTH)* (`CFQ7TTC0LH18:000P`), *1 Year* |
 | Bill-to Address ID | Only with several billing addresses |
+| Microsoft Partner ID (MPN) | Your Microsoft Partner ID, a number (e.g. `6975458`), sent as `tier1_mpn`; not a part number |
+| Ingram Micro Portal | Address of the Ingram Micro portal, shown when a new tenant is created there (§7.4) |
 | Webhook Secret Key | From the portal; Webhook URL is shown to register there |
 | Require Ingram Micro Relationship / Customer Agreement | On |
 | Vendor Fields tab | Microsoft order fields (or *Import Vendor Fields* from a quote) |
@@ -247,6 +249,33 @@ Applied when a tenant connects through the shared app, or with *Apply Configurat
 - **Product Catalogue**: SKU part number → friendly name. Unknown licenses get the name of
   the Partner Center offer, else a generated one: rename if needed.
 - **Partner Center Offers**: read only, filters *No Teams*, *Monthly Term*, country.
+
+### 7.4 New tenants: Ingram Micro portal first, subscriptions afterwards
+
+The Ingram Micro API creates a tenant only with an order. To create the **tenant alone**,
+the tenant (type New) uses the channel **Ingram Micro Portal, then Subscriptions**
+(*Create Through*, Tenant Creation tab), the default:
+
+1. Fill in the contact, registered address, Customer Agreement (who and when), Customer
+   Tax ID (India: GSTIN) and the `.onmicrosoft.com` name. *Subscriptions to Buy* is
+   optional at this point.
+2. **Check**: data, Tax ID where Microsoft requires it, name free in Microsoft 365. No call
+   to Ingram Micro.
+3. **Create in Ingram Micro Portal**: Odoo shows every value to enter in the portal, in the
+   formats Microsoft accepts (phone digits only, agreement date MM-DD-YYYY). Create the
+   tenant there, as a new Microsoft customer without subscription.
+4. Back in Odoo: correct *Domain Created* if the portal used another name, enter the
+   **End User ID** if the portal shows one (saved on the customer, sent with its orders),
+   tick *Created in the Ingram Micro Portal* and **Confirm**. The tenant is *Creating*.
+5. Odoo sees the tenant once its domain exists in Microsoft 365 (5 minutes later, then
+   every hour, or **Check Creation**): *Created*, Ingram Micro relationship confirmed.
+   **Back to Ready** if it was not created after all.
+6. **Order Subscriptions to Buy** (or the Subscriptions step of the provisioning): an
+   order for the existing tenant (`tenant_preference` existing), approved as any order.
+
+The other channel, **Ingram Micro API, with the First Order**, creates the tenant with the
+order of its Subscriptions to Buy. The default channel of new tenants is the system
+parameter `m365.tenant_creation_channel` (`ingram_portal` or `ingram`).
 
 ## 8. Customer file (Bulk Import Tenant, type New)
 

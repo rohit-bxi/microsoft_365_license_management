@@ -319,6 +319,8 @@ class M365TenantProvisioning(models.Model):
             elif (rec.provision_state == 'queued' and not rec.prov_approve_orders
                   and sudo._ingram_creation_order().state == 'submitted'):
                 steps['prov_tenant'] = 'action'  # the order creating it waits for approval
+            elif rec.creation_channel == 'ingram_portal' and rec.provision_state == 'ready':
+                steps['prov_tenant'] = 'action'  # a person creates it in the portal
             else:
                 steps['prov_tenant'] = 'pending'
             channel = sudo._purchase_channel()

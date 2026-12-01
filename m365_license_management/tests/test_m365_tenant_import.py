@@ -27,6 +27,8 @@ class TestM365TenantImport(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # New tenants created with their first order (API channel), as before the portal channel
+        cls.env['ir.config_parameter'].set_param('m365.tenant_creation_channel', 'ingram')
         # The tenants of the database (e.g. imported from the template) must not clash
         # with the rows of the test files, which have to be unique among all tenants
         for tenant in cls.env['m365.tenant'].with_context(active_test=False).search([]):

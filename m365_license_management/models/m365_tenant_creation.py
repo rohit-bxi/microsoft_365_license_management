@@ -1,12 +1,22 @@
 # -*- coding: utf-8 -*-
 """Creation of new Microsoft 365 customer tenants.
 
-A tenant of type *New* is created by Ingram Micro with its first order (see
-``m365_ingram_tenant.py``), then connected through Microsoft Graph like an existing
-tenant::
+A tenant of type *New* is created through Ingram Micro (see ``m365_ingram_tenant.py``),
+then connected through Microsoft Graph like an existing tenant. Two channels
+(``creation_channel``):
 
-    To Check --Check--> Ready --Create in Microsoft 365--> Creating --> Created
-                                                               +--error--> Failed --Retry--+
+* **Ingram Micro portal, then subscriptions** (default): the tenant alone is created by a
+  person in the Ingram Micro portal, guided by Odoo; the Subscriptions to Buy are ordered
+  afterwards, through the API, for the existing tenant. The Ingram Micro API has no call
+  creating a tenant without an order.
+* **Ingram Micro API, with the first order**: the order of the Subscriptions to Buy asks
+  Ingram Micro to create the tenant (``tenant_preference`` new).
+
+The default channel of new tenants is the system parameter
+``m365.tenant_creation_channel`` (``ingram_portal`` or ``ingram``)::
+
+    To Check --Check--> Ready --Create--> Creating --> Created
+                                             +--error--> Failed --Retry--+
 
 The creation through Microsoft Partner Center (REST API ``POST /v1/customers``, behind
 ``New-PartnerCustomer`` of the ``Bulk-M365Customers.ps1`` script) is disabled: there is no
@@ -56,19 +66,27 @@ CUSTOMER_FIELDS = set(REQUIRED_FIELDS) | {
 # Still editable in Odoo once the tenant is created
 RENAMEABLE_FIELDS = {'name', 'domain'}
 PROVISION_BATCH = 20  # tenants created per run of the scheduled action
+CREATION_CHANNELS = [
+    ('ingram_portal', 'Ingram Micro Portal, then Subscriptions'),
+    ('ingram', 'Ingram Micro API, with the First Order'),
+    # PARTNER CENTER (disabled)
+    # ('partner_center', 'Partner Center'),
+]
+# System parameter: default channel of the new tenants
+CHANNEL_PARAM = 'm365.tenant_creation_channel'
 
 
 class M365Tenant(models.Model):
     _inherit = 'm365.tenant'
 
     creation_channel = fields.Selection(
-        [('ingram', 'Ingram Micro'),
-         # PARTNER CENTER (disabled)
-         # ('partner_center', 'Partner Center'),
-         ],
-        string="Create Through", required=True, default='ingram',
-        help="Ingram Micro: the first order of the Subscriptions to Buy asks Ingram Micro to "
-             "create the tenant.")
+        CREATION_CHANNELS, string="Create Through", required=True,
+        default=lambda self: self._default_creation_channel(),
+        help="Ingram Micro Portal, then Subscriptions: the tenant alone is created in the "
+             "Ingram Micro portal (Create in Ingram Micro Portal shows what to enter); the "
+             "Subscriptions to Buy are ordered once it exists in Microsoft 365.\n"
+             "Ingram Micro API, with the First Order: the order of the Subscriptions to Buy "
+             "asks Ingram Micro to create the tenant.")
     # Customer data (CompanyProfile / BillingProfile of the Partner Center customer)
     partner_account_id = fields.Many2one('m365.partner.account',
                                          string="Shared App", tracking=True,
@@ -139,6 +157,12 @@ class M365Tenant(models.Model):
     @api.model
     def _default_partner_account(self):
         return self.env['m365.partner.account'].search([], limit=1)
+
+    @api.model
+    def _default_creation_channel(self):
+        """System parameter m365.tenant_creation_channel, else the Ingram Micro portal."""
+        value = self.env['ir.config_parameter'].sudo().get_param(CHANNEL_PARAM)
+        return value if value in dict(CREATION_CHANNELS) else 'ingram_portal'
 
     @staticmethod
     def _normalise_domain(value):

@@ -53,14 +53,26 @@
                     -->
                     <button name="action_create" type="object" string="Create in Microsoft 365"
                             class="btn-primary"
-                            invisible="tenant_type != 'new' or provision_state != 'ready'"
+                            invisible="tenant_type != 'new' or provision_state != 'ready' or creation_channel == 'ingram_portal'"
                             confirm="Order the Subscriptions to Buy from Ingram Micro, which creates this tenant? The order is billed to your Ingram Micro account and the tenant cannot be deleted from Odoo."
+                            groups="m365_license_management.group_m365_admin"/>
+                    <button name="action_create_in_portal" type="object"
+                            string="Create in Ingram Micro Portal" class="btn-primary"
+                            invisible="tenant_type != 'new' or provision_state not in ('ready', 'failed') or creation_channel != 'ingram_portal'"
                             groups="m365_license_management.group_m365_admin"/>
                     <button name="action_check_ingram_creation" type="object" string="Check Creation"
                             invisible="tenant_type != 'new' or provision_state != 'queued'"
                             groups="m365_license_management.group_m365_admin"/>
+                    <button name="action_portal_back_to_ready" type="object" string="Back to Ready"
+                            invisible="tenant_type != 'new' or provision_state != 'queued' or creation_channel != 'ingram_portal'"
+                            confirm="Back to Ready? Do it when the tenant was not created in the Ingram Micro portal, or was created with another .onmicrosoft.com name: then create it again in Odoo with that name."
+                            groups="m365_license_management.group_m365_admin"/>
+                    <button name="action_order_requested_subscriptions" type="object"
+                            string="Order Subscriptions to Buy" class="btn-primary"
+                            invisible="tenant_type != 'new' or provision_state != 'done' or creation_channel != 'ingram_portal' or not requested_subscriptions or ingram_order_count"
+                            groups="m365_license_management.group_m365_admin"/>
                     <button name="action_create" type="object" string="Retry" class="btn-primary"
-                            invisible="tenant_type != 'new' or provision_state != 'failed'"
+                            invisible="tenant_type != 'new' or provision_state != 'failed' or creation_channel == 'ingram_portal'"
                             groups="m365_license_management.group_m365_admin"/>
                     <button name="action_reset_creation" type="object" string="Reset to Draft"
                             invisible="tenant_type != 'new' or provision_state != 'failed'"
@@ -149,7 +161,27 @@
                         minute.
                     </div>
                     -->
-                    <div class="alert alert-info" role="alert" invisible="provision_state != 'queued'">
+                    <div class="alert alert-info" role="alert"
+                         invisible="provision_state != 'ready' or creation_channel != 'ingram_portal'">
+                        Checked. Press <b>Create in Ingram Micro Portal</b>: Odoo shows what to
+                        enter in the Ingram Micro portal to create the tenant alone. The
+                        Subscriptions to Buy are ordered once the tenant exists.
+                    </div>
+                    <div class="alert alert-info" role="alert"
+                         invisible="provision_state != 'queued' or creation_channel != 'ingram_portal'">
+                        Created in the Ingram Micro portal. Odoo sees the tenant when
+                        <field name="domain" nolabel="1" class="d-inline" readonly="1"/> exists
+                        in Microsoft 365: checked every hour, or press <b>Check Creation</b>.
+                        Ingram Micro gives the initial admin user.
+                    </div>
+                    <div class="alert alert-info" role="alert"
+                         invisible="provision_state != 'done' or creation_channel != 'ingram_portal' or not requested_subscriptions or ingram_order_count">
+                        The tenant exists. Press <b>Order Subscriptions to Buy</b> to order them
+                        from Ingram Micro for this tenant (approval needed), or let the
+                        provisioning order them.
+                    </div>
+                    <div class="alert alert-info" role="alert"
+                         invisible="provision_state != 'queued' or creation_channel == 'ingram_portal'">
                         Ingram Micro creates the tenant with the order
                         <field name="ingram_creation_order_id" nolabel="1" class="d-inline"
                                groups="m365_license_management.group_m365_admin"/>,
@@ -195,9 +227,11 @@
                               groups="m365_license_management.group_m365_admin">
                             <group>
                                 <group string="Ingram Micro">
+                                    <field name="creation_channel"
+                                           readonly="provision_state in ('queued', 'done')"/>
                                     <field name="requested_subscriptions"
-                                           required="tenant_type == 'new' and provision_state == 'draft'"
-                                           readonly="provision_state in ('queued', 'done')"
+                                           required="tenant_type == 'new' and provision_state == 'draft' and creation_channel == 'ingram'"
+                                           readonly="provision_state == 'queued' or (provision_state == 'done' and (creation_channel == 'ingram' or ingram_order_count))"
                                            placeholder="Microsoft 365 Business Basic = 10"/>
                                     <field name="mca_accepted" readonly="provision_state in ('queued', 'done')"/>
                                     <field name="mca_first_name" invisible="not mca_accepted"
@@ -214,10 +248,19 @@
                                            readonly="provision_state in ('queued', 'done')"/>
                                     <!-- Anchor of the views stored before 19.0.1.10.1 (upgrade) -->
                                     <field name="enable_gdap" invisible="1"/>
-                                    <div colspan="2" class="text-muted">
+                                    <div colspan="2" class="text-muted"
+                                         invisible="creation_channel != 'ingram'">
                                         Ingram Micro creates the tenant with the order of the
                                         Subscriptions to Buy, with the acceptance of the
                                         Microsoft Customer Agreement and the address below.
+                                    </div>
+                                    <div colspan="2" class="text-muted"
+                                         invisible="creation_channel != 'ingram_portal'">
+                                        The tenant alone is created in the Ingram Micro portal
+                                        with the acceptance of the Microsoft Customer Agreement
+                                        and the address below. The Subscriptions to Buy
+                                        (optional here) are ordered afterwards, as a separate
+                                        order for the existing tenant.
                                     </div>
                                 </group>
                                 <!-- PARTNER CENTER (disabled)
@@ -616,8 +659,70 @@
             <p class="o_view_nocontent_smiling_face">Connect your first Microsoft 365 tenant</p>
             <p>Type <b>Existing</b>: register an application in Microsoft Entra ID and enter its
                credentials to start synchronising the license inventory.</p>
-            <p>Type <b>New</b>: Ingram Micro creates the tenant with the order of its
-               subscriptions, then connect it.</p>
+            <p>Type <b>New</b>: the tenant is created through Ingram Micro (in its portal,
+               then its subscriptions are ordered; or with the order of its subscriptions),
+               then connect it.</p>
+        </field>
+    </record>
+
+    <!-- Creation in the Ingram Micro portal -->
+    <record id="view_m365_tenant_portal_creation_form" model="ir.ui.view">
+        <field name="name">m365.tenant.portal.creation.form</field>
+        <field name="model">m365.tenant.portal.creation</field>
+        <field name="arch" type="xml">
+            <form string="Create in Ingram Micro Portal">
+                <p>
+                    Create this tenant <b>alone</b> (no subscription) in the Ingram Micro
+                    portal, as a new Microsoft customer, with the values below. Then come back,
+                    tick <b>Created in the Ingram Micro Portal</b> and press <b>Confirm</b>.
+                    The Subscriptions to Buy are ordered once the tenant exists in Microsoft 365.
+                </p>
+                <field name="portal_url" widget="url" invisible="not portal_url" readonly="1"/>
+                <group>
+                    <group string="Customer">
+                        <field name="tenant_id"/>
+                        <field name="company_name" widget="CopyClipboardChar"/>
+                        <field name="domain_prefix" widget="CopyClipboardChar"/>
+                        <field name="culture" widget="CopyClipboardChar"/>
+                        <field name="tax_id" widget="CopyClipboardChar" invisible="not tax_id"/>
+                        <field name="mpn" widget="CopyClipboardChar" invisible="not mpn"/>
+                        <field name="indirect_reseller_domain" widget="CopyClipboardChar"
+                               invisible="not indirect_reseller_domain"/>
+                    </group>
+                    <group string="Contact">
+                        <field name="contact_first_name" widget="CopyClipboardChar"/>
+                        <field name="contact_last_name" widget="CopyClipboardChar"/>
+                        <field name="contact_email" widget="CopyClipboardChar"/>
+                        <field name="contact_phone" widget="CopyClipboardChar"/>
+                    </group>
+                    <group string="Address">
+                        <field name="address_line1" widget="CopyClipboardChar"/>
+                        <field name="address_line2" widget="CopyClipboardChar"
+                               invisible="not address_line2"/>
+                        <field name="city" widget="CopyClipboardChar"/>
+                        <field name="state" widget="CopyClipboardChar"/>
+                        <field name="postal_code" widget="CopyClipboardChar"/>
+                        <field name="country"/>
+                    </group>
+                    <group string="Microsoft Customer Agreement">
+                        <field name="mca_first_name" widget="CopyClipboardChar"/>
+                        <field name="mca_last_name" widget="CopyClipboardChar"/>
+                        <field name="mca_email" widget="CopyClipboardChar"/>
+                        <field name="mca_date" widget="CopyClipboardChar"/>
+                    </group>
+                </group>
+                <group string="Result in the Portal">
+                    <field name="created_domain"
+                           help="Change it only if the portal created another .onmicrosoft.com name."/>
+                    <field name="end_user_id" placeholder="If the portal shows one"/>
+                    <field name="confirmed"/>
+                </group>
+                <footer>
+                    <button name="action_confirm" type="object" string="Confirm"
+                            class="btn-primary" data-hotkey="q" invisible="not confirmed"/>
+                    <button string="Cancel" special="cancel" data-hotkey="x"/>
+                </footer>
+            </form>
         </field>
     </record>
 </odoo>

@@ -1,14 +1,32 @@
 # -*- coding: utf-8 -*-
-"""New tenants created by Ingram Micro (19.0.1.10.0).
+"""New tenants created through Ingram Micro (19.0.1.10.0, portal channel 19.0.1.11.0).
 
-Ingram Micro has no API that only creates a customer: a new Microsoft tenant is created
-with the first order of the customer, whose lines carry the vendor required information
-(``vriAdditionalAttributes``) ``tenant_preference = new`` and the data of the tenant::
+Ingram Micro has no API that only creates a customer: through the API, a new Microsoft
+tenant is created with the first order of the customer, whose lines carry the vendor
+required information (``vriAdditionalAttributes``) ``tenant_preference = new`` and the
+data of the tenant::
 
     POST /resellers/v7/vendorrequiredinfo   the fields Microsoft requires for the plans
     POST /resellers/v7/orders               order + new tenant (result by webhook)
 
-A tenant of type New (the creation through Partner Center is disabled)::
+**Portal channel** (``creation_channel`` ingram_portal, the default): the tenant alone is
+created in the Ingram Micro portal by a person, then the Subscriptions to Buy are ordered
+through the API for the existing tenant::
+
+    To Check --Check--> Ready --Create in Ingram Micro Portal--> Creating --> Created
+                 (no Subscriptions        (wizard: what to enter in       |   (domain found
+                  to Buy needed)           the portal; Created in Portal) |    in Microsoft)
+                                                                          v
+                         Order Subscriptions to Buy (tenant_preference existing), approved
+
+* Check: the data of the tenant, the Customer Agreement recorded, the Tax ID where
+  Microsoft requires it, the .onmicrosoft.com domain free; no call to Ingram Micro.
+* Created in Portal: the final .onmicrosoft.com domain and the End User ID shown by the
+  portal (saved on the customer, sent with the later orders) are recorded.
+* Created: as for the API channel, once the domain exists in Microsoft 365; Ingram
+  Micro is its indirect provider.
+
+**API channel** (``creation_channel`` ingram), a tenant of type New::
 
     To Check --Check--> Ready --Create in Microsoft 365--> Creating --> Created
                                   (order of the Subscriptions     |
@@ -43,8 +61,10 @@ import requests
 from odoo import Command, _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
+from .customer_customer import INGRAM_END_USER_ID_MAX
 from .m365_ingram_account import M365IngramError
 from .m365_tenant import M365GraphError
+from .m365_tenant_creation import DOMAIN_RE, REGISTRATION_COUNTRIES
 
 _logger = logging.getLogger(__name__)
 
@@ -80,6 +100,11 @@ class M365IngramAccountTenant(models.Model):
         help="Your Microsoft Partner ID, sent as tier1_mpn (Microsoft Partner Number) in "
              "the orders: Ingram Micro requires it for the Microsoft subscriptions. A "
              "number, e.g. 6975458.")
+    portal_url = fields.Char(
+        string="Ingram Micro Portal",
+        help="Address of the Ingram Micro portal where the tenants of the channel \"Ingram "
+             "Micro Portal, then Subscriptions\" are created: shown with what to enter "
+             "there.")
 
     def _mpn_error(self):
         """The Microsoft Partner ID is a number: anything else (UAT, Dec 2026: the part
@@ -223,6 +248,9 @@ class M365IngramOrderTenant(models.Model):
             'microsoft_domain': tenant._initial_domain_prefix(),
             # The reseller relationship request is needed only when there is none yet
             'relationship_url': 'no' if tenant.ingram_relationship else 'yes',
+            # Also asked for existing tenants in India (vendor required info, Dec 2026)
+            'partner_on_record_attestation_accepted': 'attestation_accepted',
+            'special_qualifications': 'None',
         }
 
     def _vendor_info_values(self):
@@ -516,6 +544,8 @@ class M365TenantIngramCreation(models.Model):
     def _ingram_creation_errors(self):
         """What Ingram Micro needs to create the tenant (Check button)."""
         self.ensure_one()
+        if self.creation_channel == 'ingram_portal':
+            return self._portal_creation_errors()
         errors = []
         if not self.env['m365.ingram.account']._get_default():
             errors.append(_("Add an Ingram Micro account first."))
@@ -549,6 +579,29 @@ class M365TenantIngramCreation(models.Model):
             # and the End User ID are reported now, not when the order fails
             errors += list(filter(None, [order._end_user_id_error()]))
             errors += order._vendor_info_errors()
+        return errors
+
+    def _portal_creation_errors(self):
+        """What the Ingram Micro portal asks to create the tenant alone: no Subscriptions
+        to Buy needed, no call to Ingram Micro. Subscriptions to Buy, when entered, must
+        be found in the catalog: they are ordered once the tenant is created."""
+        self.ensure_one()
+        errors = []
+        if not self.address_state and self.country_id.state_ids:
+            errors.append(_("%s is required: the Ingram Micro portal sends it to Microsoft.",
+                            self._fields['address_state'].string))
+        if not self._mca_recorded():
+            errors.append(_("Record who accepted the Microsoft Customer Agreement, and when: "
+                            "the Ingram Micro portal asks for it to create the tenant."))
+        if self.country_id.code in REGISTRATION_COUNTRIES and not self._ingram_tax_id():
+            errors.append(_("%(field)s is required for %(country)s (e.g. the GSTIN in India), "
+                            "on the tenant or as Tax ID of its customer: the Ingram Micro "
+                            "portal asks for it to create the tenant.",
+                            field=self._fields['organization_registration_number'].string,
+                            country=self.country_id.name))
+        if (self.requested_subscriptions or '').strip():
+            _lines, line_errors = self._parse_requested_ingram()
+            errors += line_errors
         return errors
 
     def _check_with_microsoft(self):
@@ -598,13 +651,20 @@ class M365TenantIngramCreation(models.Model):
     # ------------------------------------------------------------------
     def action_create(self):
         """Order the Subscriptions to Buy of the checked (or failed) new tenants from
-        Ingram Micro, approved by the administrator: Ingram Micro creates the tenants."""
+        Ingram Micro, approved by the administrator: Ingram Micro creates the tenants.
+        A tenant of the portal channel opens instead what to enter in the portal."""
         self._check_admin()
         todo = self.filtered(lambda t: t.tenant_type == 'new'
                              and t.provision_state in ('ready', 'failed'))
         if not todo:
             raise UserError(_("Check the tenants first: only checked or failed new tenants "
                               "can be created."))
+        portal = todo.filtered(lambda t: t.creation_channel == 'ingram_portal')
+        if portal:
+            if len(todo) > 1:
+                raise UserError(_("Tenants created in the Ingram Micro portal are created one "
+                                  "by one: open %s.", ", ".join(portal.mapped('name'))))
+            return portal.action_create_in_portal()
         messages, errors = [], []
         for rec in todo:
             try:
@@ -649,13 +709,110 @@ class M365TenantIngramCreation(models.Model):
             cron.sudo()._trigger(at=datetime.now(timezone.utc).replace(tzinfo=None)
                                  + CHECK_AFTER)
 
+    # Portal channel
+    def action_create_in_portal(self):
+        """What to enter in the Ingram Micro portal to create the tenant alone."""
+        self._check_admin()
+        self.ensure_one()
+        if self.tenant_type != 'new' or self.creation_channel != 'ingram_portal':
+            raise UserError(_("%s is not a new tenant created in the Ingram Micro portal.",
+                              self.name))
+        if self.provision_state not in ('ready', 'failed'):
+            raise UserError(_("Check tenant %s first.", self.name))
+        wizard = self.env['m365.tenant.portal.creation'].create({
+            'tenant_id': self.id,
+            'created_domain': (self.domain or '').split('.')[0],
+            'end_user_id': (self.sudo().tenant_customer_id.ingram_end_user_id or '').strip()
+            or False,
+        })
+        return {
+            'type': 'ir.actions.act_window',
+            'name': _("Create in Ingram Micro Portal"),
+            'res_model': 'm365.tenant.portal.creation',
+            'res_id': wizard.id,
+            'view_mode': 'form',
+            'target': 'new',
+        }
+
+    def _portal_created(self, domain=None, end_user_id=None):
+        """The tenant was created in the Ingram Micro portal: Creating until its domain
+        exists in Microsoft 365.
+
+        :param domain: the .onmicrosoft.com domain created, when not the one of Odoo
+        :param end_user_id: the End User ID of the customer shown by the portal, saved on
+            the customer and sent with its orders
+        """
+        self.ensure_one()
+        sudo = self.sudo()
+        domain = self._normalise_domain(domain) or self.domain
+        if not DOMAIN_RE.match(domain or ''):
+            raise UserError(_("Domain \"%s\" is not valid, e.g. contoso.onmicrosoft.com.",
+                              domain))
+        if len(domain.split('.')[0]) > DOMAIN_PREFIX_MAX:
+            raise UserError(_("Ingram Micro accepts %s characters at most before "
+                              ".onmicrosoft.com.", DOMAIN_PREFIX_MAX))
+        end_user_id = (end_user_id or '').strip()
+        customer = sudo.tenant_customer_id
+        if end_user_id:
+            if not customer:
+                raise UserError(_("Link tenant %s to a tenant customer first: its End User "
+                                  "ID is saved on the customer.", self.name))
+            if len(end_user_id) > INGRAM_END_USER_ID_MAX:
+                raise UserError(_("Ingram Micro accepts an End User ID of %s characters at "
+                                  "most.", INGRAM_END_USER_ID_MAX))
+            customer.ingram_end_user_id = end_user_id
+        changed = domain != self.domain
+        old = self.domain
+        sudo.write({'domain': domain, 'provision_state': 'queued', 'provision_error': False,
+                    'queued_by': self.env.uid})
+        message = _("Created in the Ingram Micro portal by %(user)s, as %(domain)s.",
+                    user=self.env.user.name, domain=domain)
+        if changed:
+            message += " " + _("(instead of %s)", old)
+        if end_user_id:
+            message += " " + _("Ingram Micro End User ID: %s.", end_user_id)
+        sudo.message_post(body=message)
+        self._log('provision_tenant', 'info', "%s: %s" % (self.name, message))
+        self._trigger_creation_check()
+        return True
+
+    def action_portal_back_to_ready(self):
+        """Not created in the portal after all (or with other data): back to Ready."""
+        self._check_admin()
+        for rec in self.filtered(lambda t: t.creation_channel == 'ingram_portal'
+                                 and t.provision_state == 'queued'):
+            rec.sudo().write({'provision_state': 'ready'})
+            rec.message_post(body=_("Back to Ready by %s: not created in the Ingram Micro "
+                                    "portal yet.", self.env.user.name))
+        return True
+
+    def action_order_requested_subscriptions(self):
+        """Order the Subscriptions to Buy of a created tenant (existing tenant at Ingram
+        Micro), submitted for approval."""
+        self._check_admin()
+        self.ensure_one()
+        if self.tenant_type == 'new' and self.provision_state != 'done':
+            raise UserError(_("Create tenant %s first: its Subscriptions to Buy are ordered "
+                              "once it exists in Microsoft 365.", self.name))
+        if self.sudo()._purchase_orders():
+            return self.action_view_ingram_orders()
+        order = self._order_requested_ingram()
+        return {
+            'type': 'ir.actions.act_window',
+            'res_model': 'm365.ingram.order',
+            'res_id': order.id,
+            'view_mode': 'form',
+            'target': 'current',
+        }
+
     def _ingram_check_created(self):
-        """Tenants whose creation order Ingram Micro accepted: Created once their domain
-        exists in Microsoft 365. :return: the tenants created"""
+        """Tenants whose creation order Ingram Micro accepted, or created in the Ingram
+        Micro portal: Created once their domain exists in Microsoft 365. :return: the
+        tenants created"""
         created = self.browse()
         for rec in self.filtered(lambda t: t.provision_state == 'queued'):
             order = rec.sudo()._ingram_creation_order()
-            if order.state not in ACCEPTED_STATES:
+            if rec.creation_channel != 'ingram_portal' and order.state not in ACCEPTED_STATES:
                 continue
             tenant_guid = rec._lookup_tenant_id(rec.domain)
             if tenant_guid and rec._ingram_creation_done(tenant_guid, order):
@@ -681,13 +838,16 @@ class M365TenantIngramCreation(models.Model):
             'ingram_relationship': True,
             'ingram_relationship_date': fields.Date.context_today(self),
         })
-        sudo.message_post(body=_("Tenant created in Microsoft 365 by Ingram Micro (order "
-                                 "%(order)s). Directory (tenant) ID: %(id)s. Ingram Micro "
-                                 "gives the initial admin user.", order=order.name,
-                                 id=tenant_guid))
+        if order:
+            how = _("by Ingram Micro (order %s)", order.name)
+        else:
+            how = _("in the Ingram Micro portal")
+        sudo.message_post(body=_("Tenant created in Microsoft 365 %(how)s. Directory (tenant) "
+                                 "ID: %(id)s. Ingram Micro gives the initial admin user.",
+                                 how=how, id=tenant_guid))
         self._log('provision_tenant', 'success',
-                  _("%(name)s (%(domain)s) created by Ingram Micro, order %(order)s.",
-                    name=self.name, domain=self.domain, order=order.name),
+                  _("%(name)s (%(domain)s) created %(how)s.",
+                    name=self.name, domain=self.domain, how=how),
                   user=sudo.queued_by or None)
         return True
 
@@ -710,6 +870,12 @@ class M365TenantIngramCreation(models.Model):
             return self._notify(_("Approve first the order(s) %s, which create the tenant.",
                                   ", ".join(waiting.sudo().mapped(
                                       lambda t: t._ingram_creation_order().name))), 'warning')
+        if queued.filtered(lambda t: t.creation_channel == 'ingram_portal'):
+            return self._notify(_(
+                "%s does not exist in Microsoft 365 yet: checked again every hour. If it was "
+                "created in the Ingram Micro portal with another .onmicrosoft.com name, press "
+                "Back to Ready and create it again in Odoo with that name.",
+                ", ".join(queued.mapped('domain'))), 'info')
         return self._notify(_("Ingram Micro has not created the tenant yet: checked again "
                               "every hour."), 'info')
 
@@ -728,6 +894,8 @@ class M365TenantIngramCreation(models.Model):
             self.action_check()
             if self.provision_state != 'ready':
                 return 'action', _("Check failed: %s", self.provision_error or '-')
+        if self.creation_channel == 'ingram_portal':
+            return self._prov_run_tenant_portal(interactive)
         order = self._ingram_creation_order()
         if order.state == 'failed':
             if not (interactive or order.send_attempted):
@@ -753,3 +921,19 @@ class M365TenantIngramCreation(models.Model):
         if self.provision_state == 'done' or self._ingram_check_created():
             return 'progress', _("Tenant created by Ingram Micro.")
         return 'waiting', _("Ingram Micro to create the tenant (order %s)", order.name)
+
+    def _prov_run_tenant_portal(self, interactive):
+        """Step of a tenant created in the Ingram Micro portal: a person creates it there;
+        the Subscriptions to Buy are ordered by the Subscriptions step afterwards."""
+        if self.provision_state == 'done' or self._ingram_check_created():
+            return 'progress', _("Tenant created in the Ingram Micro portal.")
+        if self.provision_state == 'queued':
+            return 'waiting', _("%s in Microsoft 365, created in the Ingram Micro portal",
+                                self.domain)
+        message = _("Create %(name)s in the Ingram Micro portal (Create in Ingram Micro "
+                    "Portal): %(error)s", name=self.name, error=self.provision_error or '-') \
+            if self.provision_state == 'failed' else \
+            _("Create %s in the Ingram Micro portal (Create in Ingram Micro Portal)", self.name)
+        if interactive:
+            return 'action', message, self.action_create_in_portal()
+        return 'action', message
