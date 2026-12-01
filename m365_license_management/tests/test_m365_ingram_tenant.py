@@ -72,7 +72,7 @@ EXPECTED_ATTRIBUTES = {
     'email_address_agreement': 'alex@fabrikam.com',
     'agreement_date': '11-10-2026',
     'customer_tax_id': '29AAACF1234A1Z5',
-    'effective_phonenumber': '+91 80 5555 0100',
+    'effective_phonenumber': '8055550100',  # national number, digits only
     'partner_on_record_attestation_accepted': 'attestation_accepted',
     'special_qualifications': 'None',
     'address_approved_by_user': 'approved',
@@ -436,6 +436,23 @@ class TestM365IngramTenant(IngramCommon):
         values = attributes(fake.bodies('POST', ORDERS)[0])
         self.assertEqual((values['agreement_date'], values['customer_po_ref']),
                          ('2026/11/10', 'PO-77'))
+
+    def test_phone_for_microsoft(self):
+        """effective_phonenumber: the national number, digits only (Microsoft refused
+        "+1 425 555 0100" as an invalid format and accepted "4255550100")."""
+        india, us, italy = (self.env.ref('base.%s' % c) for c in ('in', 'us', 'it'))
+        for country, phone, expected in (
+                (india, '+91 80 5555 0100', '8055550100'),
+                (india, '0091-80-5555-0100', '8055550100'),
+                (india, '080 5555 0100', '8055550100'),
+                (india, '98450 12345', '9845012345'),
+                (us, '+1 425 555 0100', '4255550100'),
+                (us, '1 (425) 555-0100', '4255550100'),
+                (us, '425.555.0100', '4255550100'),
+                (italy, '+39 06 1234 5678', '0612345678'),
+                (india, False, '')):
+            self.new.write({'country_id': country.id, 'contact_phone': phone})
+            self.assertEqual(self.new._ingram_phone(), expected, phone)
 
     def test_check_end_user_id_length(self):
         """An End User ID longer than Ingram Micro accepts (saved before the limit) is

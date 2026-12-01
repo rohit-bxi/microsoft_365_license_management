@@ -56,6 +56,8 @@ DATE_HINT_RE = re.compile(r'(?<![A-Za-z])(YYYY|YY|MM|DD)([-/. ])(YYYY|YY|MM|DD)\
                           r'(YYYY|YY|MM|DD)(?![A-Za-z])', re.I)
 DATE_TOKENS = {'YYYY': '%Y', 'YY': '%y', 'MM': '%m', 'DD': '%d'}
 DEFAULT_DATE_FORMAT = '%m-%d-%Y'  # agreement_date as Ingram Micro accepted it
+# Countries whose national phone numbers keep their leading 0
+KEEP_LEADING_ZERO = ('IT', 'SM', 'VA')
 CHECK_AFTER = timedelta(minutes=5)  # first look for the tenant after Ingram's answer
 # Order statuses: the tenant is being created / Ingram Micro accepted the order
 OPEN_STATES = ('submitted', 'sending', 'sent', 'confirmed', 'delivered')
@@ -181,7 +183,7 @@ class M365IngramOrderTenant(models.Model):
             'effective_state': tenant.address_state or '',
             'effective_postal_code': tenant.postal_code or '',
             'effective_country': tenant.country_id.code or '',
-            'effective_phonenumber': tenant.contact_phone or '',
+            'effective_phonenumber': tenant._ingram_phone(),
             'mca_acceptance': 'yes',
             'first_name_agreement': tenant.mca_first_name or '',
             'last_name_agreement': tenant.mca_last_name or '',
@@ -435,6 +437,26 @@ class M365TenantIngramCreation(models.Model):
         if (self.culture or '').strip():
             return self.culture.strip()
         return 'en-%s' % self.country_id.code if self.country_id.code else DEFAULT_CULTURE
+
+    def _ingram_phone(self):
+        """Contact phone as Microsoft accepts it (``effective_phonenumber``): the national
+        number, digits only, e.g. +91 80 5555 0100 or 080 5555 0100 -> 8055550100,
+        +1 425 555 0100 -> 4255550100. Written otherwise, Microsoft refuses it ("The phone
+        number +1 425 555 0100 has an invalid format", Ingram Micro sandbox, Dec 2026)."""
+        self.ensure_one()
+        phone = (self.contact_phone or '').strip()
+        digits = re.sub(r'\D', '', phone)
+        code = str(self.country_id.phone_code or '')
+        if phone.startswith(('+', '00')):  # international: without the country code
+            if phone.startswith('00'):
+                digits = digits[2:]
+            if code and digits.startswith(code):
+                digits = digits[len(code):]
+        elif code == '1' and len(digits) == 11 and digits.startswith('1'):
+            digits = digits[1:]  # 1 425 555 0100: trunk prefix of North America
+        if self.country_id.code not in KEEP_LEADING_ZERO:
+            digits = digits.lstrip('0')  # trunk prefix, e.g. 080 in India
+        return digits
 
     def _ingram_tax_id(self):
         """Tax ID of the customer (``customer_tax_id``): the one of the tenant, else the Tax
