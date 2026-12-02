@@ -653,7 +653,8 @@ class M365TenantIngramCreation(models.Model):
         if not errors:
             # What the order will send: the fields Ingram Micro requires (e.g. tier1_mpn)
             # and the End User ID are reported now, not when the order fails
-            errors += list(filter(None, [order._end_user_id_error()]))
+            errors += list(filter(None, [order._end_user_id_error(),
+                                         order._end_user_errors()]))
             errors += order._vendor_info_errors()
         return errors
 

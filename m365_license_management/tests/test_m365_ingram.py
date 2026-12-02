@@ -611,6 +611,40 @@ class TestM365Ingram(IngramCommon):
         self.assertEqual(order._refusal_hint('HTTP 400: Invalid part number.'),
                          'HTTP 400: Invalid part number.')
 
+    def test_end_user_incomplete(self):
+        """An end user without address, country, email nor phone (UAT, Dec 2026: customer
+        BXI TECH, refused 4 times by Ingram Micro): the order is not sent, the missing
+        fields are named with where to enter them."""
+        customer = self.tenant.tenant_customer_id
+        customer.child_ids.write({'email': False, 'phone': False})
+        customer.write({'street': False, 'city': False, 'zip': False, 'country_id': False,
+                        'email': False, 'phone': False})
+        order = self._order()
+        with self.assertRaises(UserError) as error:
+            order.action_submit()
+        self.assertIn('end user of order %s to find or create it. Missing: Street, City, '
+                      'ZIP, Country, Email, Phone. Enter them on customer Contoso Ltd.'
+                      % order.name, str(error.exception))
+        self.assertEqual(order.state, 'draft')
+        # Complete: submitted
+        customer.write({'street': '1 MG Road', 'city': 'Bengaluru', 'zip': '560001',
+                        'country_id': self.env.ref('base.in').id, 'email': 'it@contoso.com',
+                        'phone': '+91 80 1234 5678'})
+        order.action_submit()
+        self.assertEqual(order.state, 'submitted')
+        # Incomplete again before the approval: not sent
+        customer.phone = False
+        fake = FakeIngram()
+        with patch(IM_PATH, side_effect=fake), self.assertRaises(UserError) as error:
+            order.with_user(self.admin).action_approve()
+        self.assertIn('Missing: Phone.', str(error.exception))
+        self.assertFalse(fake.bodies('POST', ORDERS))
+        self.assertEqual(order.state, 'submitted')
+        # Without customer: the data of the tenant
+        self.tenant.tenant_customer_id = False
+        self.assertIn('Enter them on tenant Contoso (contact and registered address)',
+                      order._end_user_errors())
+
     def test_order_checks(self):
         Order = self.env['m365.ingram.order'].with_user(self.admin)
         with self.assertRaisesRegex(UserError, 'Add the plans'):

@@ -35,6 +35,11 @@ class TestM365ApiExtras(HttpCase, M365Common):
             'ingram_relationship': True, 'mca_accepted': True, 'mca_first_name': 'Megan',
             'mca_email': 'megan@contoso.com', 'mca_date': fields.Date.today(),
         })
+        # The end user of the license orders (Ingram Micro needs it complete)
+        cls.tenant.tenant_customer_id.write({
+            'street': '1 MG Road', 'city': 'Bengaluru', 'zip': '560001',
+            'country_id': cls.env.ref('base.in').id, 'email': 'it@contoso.com',
+            'phone': '+91 80 1234 5678'})
         cls.env['m365.ingram.account'].search([]).active = False
         cls.ingram = cls.env['m365.ingram.account'].create({
             'name': 'Ingram', 'client_id': 'im', 'client_secret': 'im',

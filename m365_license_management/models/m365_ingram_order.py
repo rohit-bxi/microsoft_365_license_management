@@ -61,6 +61,11 @@ END_CUSTOMER_REF_MAX = 18     # endCustomerOrderNumber
 LINES_MAX = 999               # customerLineNumber: 3 characters
 END_USER_LIMITS = {'companyName': 40, 'addressLine1': 70, 'addressLine2': 70, 'city': 25,
                    'state': 3, 'postalCode': 10, 'countryCode': 10}
+# The end user (endUserInfo) without them, Ingram Micro can neither find nor create it
+# ("Please provide valid end-user information", UAT, Dec 2026: the order of a customer
+# without address, country, email nor phone): key -> field of the customer
+END_USER_REQUIRED = [('addressLine1', 'street'), ('city', 'city'), ('postalCode', 'zip'),
+                     ('countryCode', 'country_id'), ('email', 'email'), ('phoneNumber', 'phone')]
 SAVE_ATTEMPTS = 3  # answer of Ingram Micro refused by PostgreSQL: saved again
 # Seconds to wait for Ingram Micro to answer an order (UAT, Dec 2026: up to 82 s). No
 # answer leaves the order unknown, and the app may not be able to search for it
@@ -264,7 +269,7 @@ class M365IngramOrder(models.Model):
             raise UserError(_(
                 "Record first who accepted the Microsoft Customer Agreement for tenant %s, "
                 "and when (Purchasing tab of the tenant).", tenant.name))
-        error = self._end_user_id_error()
+        error = self._end_user_id_error() or self._end_user_errors()
         if error:
             raise UserError(error)
         for line in self.line_ids:
@@ -491,6 +496,31 @@ class M365IngramOrder(models.Model):
                  "characters: Ingram Micro accepts %(max)s at most. Correct it on the "
                  "customer.", id=end_user_id, customer=self._end_user_id_customer().name,
                  count=len(end_user_id), max=INGRAM_END_USER_ID_MAX)
+
+    def _end_user_errors(self):
+        """The end user sent with the order lacks what Ingram Micro needs to find or create
+        it: refused before it is sent. :return: the error or ''"""
+        self.ensure_one()
+        order = self.sudo()
+        info = order._end_user_info()
+        Customer = self.env['customer.customer']
+        missing = [Customer._fields[fname].string for key, fname in END_USER_REQUIRED
+                   if not info.get(key)]
+        if not missing:
+            return ''
+        tenant = order.tenant_id
+        customer = tenant.tenant_customer_id
+        if customer:
+            where = _("on customer %s", customer.name)
+        else:
+            where = _("on tenant %s (contact and registered address), or link the tenant to "
+                      "a tenant customer that has them", tenant.name)
+        # Not saved yet (Check of a new tenant): the order to come
+        what = (_("order %s", self.name) if self._origin.id
+                else _("the order of tenant %s", tenant.name))
+        return _("Ingram Micro needs the address, country, email and phone of the end user "
+                 "of %(what)s to find or create it. Missing: %(fields)s. Enter them "
+                 "%(where)s.", what=what, fields=", ".join(missing), where=where)
 
     def _end_user_info(self):
         tenant = self.tenant_id
