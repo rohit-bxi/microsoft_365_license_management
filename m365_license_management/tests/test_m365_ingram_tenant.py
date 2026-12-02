@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """New tenants created by Ingram Micro with their first order (19.0.1.10.0)."""
 import copy
+from datetime import timedelta
 from unittest.mock import patch
 
 import requests
@@ -254,6 +255,37 @@ class TestM365IngramTenant(IngramCommon):
         # A tenant created stays created, whatever happens to its order
         order.write({'state': 'cancelled'})
         self.assertEqual(self.new.provision_state, 'done')
+
+    def test_sandbox_and_not_found_after_a_day(self):
+        """A sandbox account of Ingram Micro creates no real tenant: the tenant form,
+        Create and the to-do of a tenant not found in Microsoft 365 a day after the
+        order was accepted say so."""
+        self.assertFalse(self.account.is_sandbox or self.new.ingram_sandbox)
+        self.account.api_url = 'https://api.ingrammicro.com:443/sandbox/'
+        self.assertTrue(self.account.is_sandbox)
+        self.new.invalidate_recordset(['ingram_sandbox'])
+        self.assertTrue(self.new.ingram_sandbox)
+        self._check()
+        _fake, action = self._create()
+        self.assertEqual(action['params']['type'], 'warning')
+        self.assertIn('Ingram Micro India is a sandbox', action['params']['message'])
+        order = self.new.ingram_creation_order_id
+        self.assertEqual((order.state, self.new.provision_state), ('sent', 'queued'))
+
+        summary = 'Fabrikam not found in Microsoft 365'
+        order.sent_date = fields.Datetime.now() - timedelta(hours=30)
+        with patch(LOOKUP, return_value=False):
+            self.env['m365.tenant']._cron_provision_tenants()
+        todos = self.new.activity_ids.filtered(lambda a: a.summary == summary)
+        self.assertTrue(todos)
+        self.assertIn('30 hours after Ingram Micro accepted order %s (confirmation C-1001)'
+                      % order.name, todos[0].note)
+        self.assertIn('Ingram Micro India is a sandbox', todos[0].note)
+        # Created after all: the to-do goes
+        with patch(LOOKUP, return_value=GUID_NEW):
+            self.env['m365.tenant']._cron_provision_tenants()
+        self.assertEqual(self.new.provision_state, 'done')
+        self.assertFalse(self.new.activity_ids.filtered(lambda a: a.summary == summary))
 
     def test_period_and_vendor_field(self):
         self.plan._set_terms([{'subscriptionPeriod': '1', 'subscriptionPeriodUnit': 'YEARS'}])
@@ -599,8 +631,10 @@ class TestM365IngramTenant(IngramCommon):
         self.env.cr.execute("UPDATE m365_tenant SET creation_channel = 'ingram_portal' "
                             "WHERE id = %s", [self.new.id])
         self.env.invalidate_all()
+        self.new.tenant_customer_id = self.env['customer.customer'].create(
+            {'name': 'Fabrikam Group'})
         tenant = self.new.with_user(self.admin)
-        tenant._portal_created()
+        tenant._portal_created(end_user_id='0012345678')
         self.assertEqual((self.new.provision_state, order.state), ('queued', 'failed'))
         with self.assertRaisesRegex(UserError, 'not by an order'):
             order.with_user(self.admin).action_retry()
@@ -776,6 +810,12 @@ class TestM365IngramPortalCreation(IngramCommon):
         }])
         with self.assertRaisesRegex(UserError, 'tick Created in the Ingram Micro Portal'):
             wizard.action_confirm()
+        # The End User ID the portal shows is required (UAT, Dec 2026: recorded as created
+        # 36 seconds after Check, without being created)
+        wizard.confirmed = True
+        with self.assertRaisesRegex(UserError, 'Enter the Ingram Micro End User ID'):
+            wizard.action_confirm()
+        self.assertEqual(self.new.provision_state, 'ready')
         wizard.write({'confirmed': True, 'end_user_id': '00123456789'})
         with self.assertRaisesRegex(UserError, '10 characters at most'):
             wizard.action_confirm()
@@ -784,6 +824,7 @@ class TestM365IngramPortalCreation(IngramCommon):
         self.assertEqual(wizard.action_confirm(), {'type': 'ir.actions.act_window_close'})
         self.assertEqual((self.new.provision_state, self.new.domain),
                          ('queued', 'fabrikam2.onmicrosoft.com'))
+        self.assertTrue(self.new.portal_created_date)
         self.assertEqual(self.customer.ingram_end_user_id, '0012345678')
         self.assertFalse(self.new.ingram_order_ids)  # no order to create it
         self.assertIn('Created in the Ingram Micro portal',
@@ -838,10 +879,20 @@ class TestM365IngramPortalCreation(IngramCommon):
         self.new.tenant_customer_id = False
         with self.assertRaisesRegex(UserError, 'Link tenant Fabrikam to a tenant customer'):
             self.new.with_user(self.admin)._portal_created(end_user_id='0012345678')
+        self.new.tenant_customer_id = self.customer
+        self._check()
+        with self.assertRaisesRegex(UserError, 'Enter the Ingram Micro End User ID'):
+            self.new.with_user(self.admin)._portal_created()
+        self.new.with_user(self.admin)._portal_created(end_user_id='0012345678')
+        self.assertEqual(self.new.provision_state, 'queued')
+        # Created again later: the End User ID already on the customer is enough
+        self.new.with_user(self.admin).action_portal_back_to_ready()
+        self.assertEqual((self.new.provision_state, self.new.portal_created_date),
+                         ('ready', False))
         self.new.with_user(self.admin)._portal_created()
         self.assertEqual(self.new.provision_state, 'queued')
-        self.new.with_user(self.admin).action_portal_back_to_ready()
-        self.assertEqual(self.new.provision_state, 'ready')
+        self.assertEqual(len([body for body in self.new.message_ids.mapped('body')
+                              if 'Ingram Micro End User ID: 0012345678' in body]), 2)
 
     def test_provisioning_step(self):
         """Next Step: Check, then a person creates the tenant in the portal (the wizard
@@ -853,7 +904,7 @@ class TestM365IngramPortalCreation(IngramCommon):
         self.assertEqual((status, action['res_model']), ('action', 'm365.tenant.portal.creation'))
         self.assertIn('in the Ingram Micro portal', message)
         self.assertEqual(tenant._prov_run_tenant(interactive=False)[0], 'action')
-        tenant._portal_created()
+        tenant._portal_created(end_user_id='0012345678')
         with patch(LOOKUP, return_value=False):
             self.assertEqual(tenant._prov_run_tenant(interactive=False)[0], 'waiting')
         with patch(LOOKUP, return_value=GUID_NEW):
@@ -879,7 +930,7 @@ class TestM365IngramPortalCreation(IngramCommon):
 
         self.assertIn(todo, run())  # a person creates it in the portal
         self.assertFalse(self.new.ingram_order_ids)
-        self.new.with_user(self.admin)._portal_created()
+        self.new.with_user(self.admin)._portal_created(end_user_id='0012345678')
         self.assertNotIn(todo, run())  # waiting for Microsoft 365: to-do removed
         self.assertFalse(self.new.ingram_order_ids)
         summaries = run(found=GUID_NEW)
@@ -887,3 +938,80 @@ class TestM365IngramPortalCreation(IngramCommon):
         self.assertEqual((self.new.provision_state, order.state, order.create_tenant),
                          ('done', 'submitted', False))
         self.assertIn('Provisioning of Fabrikam: Subscriptions needs action', summaries)
+
+    def test_wizard_links_a_customer(self):
+        """A tenant without customer (e.g. added on the customer portal) gets the one chosen
+        when it is recorded as created: its End User ID is saved there."""
+        self.new.write({'tenant_customer_id': False,
+                        'organization_registration_number': '29AAAFG0000A1Z1'})
+        self._check()
+        self.assertEqual(self.new.provision_state, 'ready', self.new.provision_error)
+        wizard = self._wizard()
+        self.assertFalse(wizard.has_customer or wizard.customer_id or wizard.end_user_id)
+        wizard.write({'confirmed': True, 'end_user_id': '0012345678'})
+        with self.assertRaisesRegex(UserError, 'Link tenant Fabrikam to a tenant customer'):
+            wizard.action_confirm()
+        wizard.customer_id = self.customer
+        wizard.action_confirm()
+        self.assertEqual((self.new.provision_state, self.new.tenant_customer_id),
+                         ('queued', self.customer))
+        self.assertEqual(self.customer.ingram_end_user_id, '0012345678')
+
+    def test_channel_tracked(self):
+        """A change of Create Through is kept in the history of the tenant (the default
+        became the portal channel in 19.0.1.11.0 and nobody saw it)."""
+        # Not tracked in the transaction creating the tenant: as if created before
+        self.env.flush_all()
+        self.env.cr.precommit.run()
+        self.new.with_user(self.admin).creation_channel = 'ingram'
+        self.env.flush_all()
+        self.env.cr.precommit.run()  # tracking values are written before the commit
+        self.env.invalidate_all()
+        tracked = self.new.message_ids.tracking_value_ids.filtered(
+            lambda v: v.field_id.name == 'creation_channel')
+        self.assertEqual((tracked.old_value_char, tracked.new_value_char),
+                         ('Ingram Micro Portal, then Subscriptions',
+                          'Ingram Micro API, with the First Order'))
+
+    def test_not_found_after_a_day(self):
+        """Recorded as created in the portal, but not in Microsoft 365 24 hours later (UAT,
+        Dec 2026: it stayed Creating, nobody told): the administrators get a to-do once,
+        removed when the tenant is no longer Creating, and again for a new record."""
+        self._check()
+        tenant = self.new.with_user(self.admin)
+        tenant._portal_created(end_user_id='0012345678')
+        summary = 'Fabrikam not found in Microsoft 365'
+
+        def hourly_check(hours_ago, found=False):
+            self.new.portal_created_date = fields.Datetime.now() - timedelta(hours=hours_ago)
+            with patch(LOOKUP, return_value=found):
+                self.env['m365.tenant']._cron_provision_tenants()
+            return self.new.activity_ids.filtered(lambda a: a.summary == summary)
+
+        def told():
+            return [body for body in self.new.message_ids.mapped('body')
+                    if 'does not exist in Microsoft 365' in body]
+
+        self.assertFalse(hourly_check(23))
+        self.assertFalse(hourly_check(30, found=None))  # Microsoft 365 gave no answer
+        todos = hourly_check(25)
+        self.assertTrue(todos)
+        self.assertIn('25 hours after Fabrikam was recorded as created in the Ingram Micro '
+                      'portal', todos[0].note)
+        self.assertIn('Back to Ready', todos[0].note)
+        self.assertTrue(self._logs('provision_tenant', self.new).filtered(
+            lambda log: log.status == 'failed' and 'does not exist' in log.message))
+        self.assertEqual(hourly_check(26), todos)  # told once per record
+        self.assertEqual(len(told()), 1)
+        self.assertEqual(self.new.provision_state, 'queued')
+
+        tenant.action_portal_back_to_ready()
+        self.assertFalse(self.new.activity_ids.filtered(lambda a: a.summary == summary))
+        tenant._portal_created()
+        # Recorded again after the first to-do: told again a day later
+        self.new.creation_alert_date = fields.Datetime.now() - timedelta(hours=48)
+        self.assertTrue(hourly_check(25))
+        self.assertEqual(len(told()), 2)
+        # Found in Microsoft 365: Created, the to-do goes
+        self.assertFalse(hourly_check(26, found=GUID_NEW))
+        self.assertEqual(self.new.provision_state, 'done')

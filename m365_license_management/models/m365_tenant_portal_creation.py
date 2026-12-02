@@ -52,10 +52,16 @@ class M365TenantPortalCreation(models.TransientModel):
         string="Domain Created",
         help="The .onmicrosoft.com name created in the portal, when the portal had to use "
              "another one.")
+    customer_id = fields.Many2one(
+        'customer.customer', string="Tenant Customer",
+        help="Customer on which the End User ID is saved: linked to the tenant when it has "
+             "none (e.g. a tenant added on the customer portal).")
+    has_customer = fields.Boolean(compute='_compute_values')
     end_user_id = fields.Char(
         string="Ingram Micro End User ID",
-        help="ID of the customer (end user) shown by the Ingram Micro portal: saved on the "
-             "customer and sent with its license orders.")
+        help="ID of the customer (end user) shown by the Ingram Micro portal once the tenant "
+             "is created: required to confirm, saved on the customer and sent with its "
+             "license orders.")
     confirmed = fields.Boolean(string="Created in the Ingram Micro Portal")
 
     @api.depends('tenant_id')
@@ -68,6 +74,7 @@ class M365TenantPortalCreation(models.TransientModel):
             reseller_domain = account.vmf_attribute_ids.filtered(
                 lambda a: a.name == 'indirect_reseller_domain' and a.source == 'fixed')[:1]
             rec.update({
+                'has_customer': bool(customer),
                 'portal_url': account.portal_url or False,
                 'company_name': customer.name or tenant.name,
                 'domain_prefix': (tenant.domain or '').split('.')[0],
@@ -93,6 +100,11 @@ class M365TenantPortalCreation(models.TransientModel):
                 'indirect_reseller_domain': reseller_domain.value or False,
             })
 
+    @api.onchange('customer_id')
+    def _onchange_customer_id(self):
+        if self.customer_id and not (self.end_user_id or '').strip():
+            self.end_user_id = (self.customer_id.ingram_end_user_id or '').strip() or False
+
     def action_confirm(self):
         """The tenant was created in the portal: Creating until it exists in Microsoft."""
         self.ensure_one()
@@ -103,5 +115,8 @@ class M365TenantPortalCreation(models.TransientModel):
                               "Created in the Ingram Micro Portal."))
         if tenant.provision_state not in ('ready', 'failed'):
             raise UserError(_("Tenant %s is not ready to be created.", tenant.name))
+        if self.customer_id and not tenant.sudo().tenant_customer_id:
+            # Undone with the rest when the creation is refused (e.g. no End User ID)
+            tenant.sudo().tenant_customer_id = self.customer_id
         tenant._portal_created(self.created_domain, self.end_user_id)
         return {'type': 'ir.actions.act_window_close'}

@@ -189,6 +189,13 @@
                         Microsoft 365: checked every hour, or press <b>Check Creation</b>.
                         Ingram Micro gives the initial admin user.
                     </div>
+                    <div class="alert alert-warning" role="alert"
+                         invisible="tenant_type != 'new' or provision_state == 'done' or creation_channel != 'ingram' or not ingram_sandbox"
+                         groups="m365_license_management.group_m365_admin">
+                        The Ingram Micro account is a <b>sandbox</b>: its orders are tests and
+                        create no real Microsoft 365 tenant, so a tenant ordered through it stays
+                        <i>Creating</i>. Real tenants need a production Ingram Micro account.
+                    </div>
                     <div class="alert alert-info" role="alert"
                          invisible="provision_state != 'done' or state != 'draft' or consent_expiry">
                         The tenant is created in Microsoft 365. To manage its licenses, press
@@ -243,6 +250,7 @@
                                     <field name="mca_date" invisible="not mca_accepted"
                                            required="mca_accepted" readonly="provision_state in ('queued', 'done')"/>
                                     <field name="ingram_creation_order_id" invisible="not ingram_creation_order_id"/>
+                                    <field name="portal_created_date" invisible="not portal_created_date"/>
                                     <field name="partner_account_id" string="Shared App Account"
                                            invisible="not partner_account_id"
                                            readonly="provision_state in ('queued', 'done')"/>
@@ -674,7 +682,8 @@
                 <p>
                     Create this tenant <b>alone</b> (no subscription) in the Ingram Micro
                     portal, as a new Microsoft customer, with the values below. Then come back,
-                    tick <b>Created in the Ingram Micro Portal</b> and press <b>Confirm</b>.
+                    enter the <b>End User ID</b> the portal shows for the customer, tick
+                    <b>Created in the Ingram Micro Portal</b> and press <b>Confirm</b>.
                     The Subscriptions to Buy are ordered once the tenant exists in Microsoft 365.
                 </p>
                 <field name="portal_url" widget="url" invisible="not portal_url" readonly="1"/>
@@ -714,7 +723,10 @@
                 <group string="Result in the Portal">
                     <field name="created_domain"
                            help="Change it only if the portal created another .onmicrosoft.com name."/>
-                    <field name="end_user_id" placeholder="If the portal shows one"/>
+                    <field name="customer_id" options="{'no_create': True}"
+                           readonly="has_customer" required="confirmed"/>
+                    <field name="end_user_id" placeholder="e.g. 0012345678"
+                           required="confirmed"/>
                     <field name="confirmed"/>
                 </group>
                 <footer>

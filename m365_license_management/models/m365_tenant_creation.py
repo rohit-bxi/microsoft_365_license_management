@@ -79,8 +79,9 @@ CHANNEL_PARAM = 'm365.tenant_creation_channel'
 class M365Tenant(models.Model):
     _inherit = 'm365.tenant'
 
+    # Tracked: the default became the portal channel (19.0.1.11.0) and nobody saw it
     creation_channel = fields.Selection(
-        CREATION_CHANNELS, string="Create Through", required=True,
+        CREATION_CHANNELS, string="Create Through", required=True, tracking=True,
         default=lambda self: self._default_creation_channel(),
         help="Ingram Micro Portal, then Subscriptions: the tenant alone is created in the "
              "Ingram Micro portal (Create in Ingram Micro Portal shows what to enter); the "

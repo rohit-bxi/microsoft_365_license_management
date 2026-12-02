@@ -70,6 +70,12 @@
                         <strong>Daily invoice and renewal synchronisation failed:</strong>
                         <field name="billing_error" nolabel="1" class="d-block"/>
                     </div>
+                    <div class="alert alert-warning" role="alert" invisible="not is_sandbox">
+                        <strong>Sandbox:</strong> the orders of this account are tests. Ingram
+                        Micro creates no real Microsoft 365 tenant through the sandbox: a new
+                        tenant ordered with it stays <i>Creating</i>. Real tenants need a
+                        production app (API URL https://api.ingrammicro.com:443).
+                    </div>
                     <div class="alert alert-info" role="status" invisible="not catalog_sync_state">
                         Catalog synchronisation <field name="catalog_sync_state" nolabel="1"
                         class="d-inline"/> since <field name="catalog_sync_date" nolabel="1"

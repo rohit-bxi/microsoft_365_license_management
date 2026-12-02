@@ -287,7 +287,7 @@ class M365TenantProvisioning(models.Model):
              "license requests, audit log).")
     prov_approve_orders = fields.Boolean(
         string="Approve Orders Automatically", copy=False, tracking=True,
-        help="The Subscriptions to Buy are ordered in Partner Center without another "
+        help="The Subscriptions to Buy are ordered from Ingram Micro without another "
              "approval (option of the customer file).")
     prov_waiting = fields.Text(string="Waiting For", readonly=True, copy=False)
     prov_error = fields.Text(string="Automatic Run Error", readonly=True, copy=False)

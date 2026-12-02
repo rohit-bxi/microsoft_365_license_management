@@ -188,7 +188,7 @@ Prerequisites at Ingram (developer.ingrammicro.com, *Xvantage Integrations API P
 
 | Field | Value |
 |-------|-------|
-| API URL | Production app: `https://api.ingrammicro.com:443`; Sandbox app: `https://api.ingrammicro.com:443/sandbox` (the token is always taken at the host root) |
+| API URL | Production app: `https://api.ingrammicro.com:443`; Sandbox app: `https://api.ingrammicro.com:443/sandbox` (the token is always taken at the host root). A sandbox account shows a *Sandbox* warning: its orders are tests and create no real Microsoft 365 tenant |
 | Client ID, Client Secret | Of **that** app (portal › Apps › the app › API Keys) |
 | Customer Number | Ingram reseller number, e.g. `63-BXTELL` (header `IM-CustomerNumber`, max 10) |
 | Country Code | e.g. `IN` |
@@ -265,11 +265,14 @@ the tenant (type New) uses the channel **Ingram Micro Portal, then Subscriptions
    formats Microsoft accepts (phone digits only, agreement date MM-DD-YYYY). Create the
    tenant there, as a new Microsoft customer without subscription.
 4. Back in Odoo: correct *Domain Created* if the portal used another name, enter the
-   **End User ID** if the portal shows one (saved on the customer, sent with its orders),
-   tick *Created in the Ingram Micro Portal* and **Confirm**. The tenant is *Creating*.
+   **End User ID** the portal shows for the customer (required; saved on the customer,
+   sent with its orders), tick *Created in the Ingram Micro Portal* and **Confirm**. The
+   tenant is *Creating*. A tenant without a tenant customer (e.g. added on the customer
+   portal) is linked to the *Tenant Customer* chosen on this screen.
 5. Odoo sees the tenant once its domain exists in Microsoft 365 (5 minutes later, then
    every hour, or **Check Creation**): *Created*, Ingram Micro relationship confirmed.
-   **Back to Ready** if it was not created after all.
+   **Back to Ready** if it was not created after all. Still not in Microsoft 365 24 hours
+   later: the administrators get a to-do *<tenant> not found in Microsoft 365*.
 6. **Order Subscriptions to Buy** (or the Subscriptions step of the provisioning): an
    order for the existing tenant (`tenant_preference` existing), approved as any order.
    The provisioning orders them only once the tenant is *Created*.
@@ -281,7 +284,10 @@ the steps: updated with the latest reason, removed when the step needs nobody an
 
 The other channel, **Ingram Micro API, with the First Order**, creates the tenant with the
 order of its Subscriptions to Buy. The default channel of new tenants is the system
-parameter `m365.tenant_creation_channel` (`ingram_portal` or `ingram`).
+parameter `m365.tenant_creation_channel` (`ingram_portal` or `ingram`); without it, the
+portal channel. A change of *Create Through* is kept in the history of the tenant. With a
+sandbox Ingram Micro account the order is a test: the tenant form says so, and the tenant
+stays *Creating* (to-do after 24 hours).
 
 A tenant moved to the portal channel after its creation order failed: the order is
 cancelled automatically (on the change of *Create Through*, or by **Create in Ingram Micro

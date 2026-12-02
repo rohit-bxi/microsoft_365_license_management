@@ -113,6 +113,10 @@ class M365IngramAccount(models.Model):
                                "Sandbox app (API products marked Sandbox): "
                                "https://api.ingrammicro.com:443/sandbox\n"
                                "The token is always requested at the root of the host.")
+    is_sandbox = fields.Boolean(
+        string="Sandbox", compute='_compute_is_sandbox',
+        help="The API URL is the one of the sandbox: its orders are tests, and Ingram Micro "
+             "creates no real Microsoft 365 tenant through it.")
     client_id = fields.Char(string="Client ID", required=True, copy=False, tracking=True)
     client_secret = fields.Char(string="Client Secret", copy=False, groups=ADMIN_GROUP)
     customer_number = fields.Char(string="Customer Number", required=True, tracking=True,
@@ -214,6 +218,19 @@ class M365IngramAccount(models.Model):
         base = self.env['m365.tenant']._public_base_url()
         for rec in self:
             rec.webhook_url = "%s/m365/ingram/webhook/%s" % (base, rec.id) if rec.id else False
+
+    @api.depends('api_url')
+    def _compute_is_sandbox(self):
+        for rec in self:
+            rec.is_sandbox = rec._is_sandbox()
+
+    def _is_sandbox(self):
+        """The API URL is the one of the sandbox (``.../sandbox``). Orders accepted by the
+        sandbox create no Microsoft 365 tenant (UAT, Dec 2026: none appeared in Microsoft
+        365 a day later)."""
+        self.ensure_one()
+        path = urllib.parse.urlparse(self._normalize_api_url(self.api_url)).path
+        return path.rstrip('/').lower().endswith('/sandbox')
 
     @api.model
     def _normalize_api_url(self, url):

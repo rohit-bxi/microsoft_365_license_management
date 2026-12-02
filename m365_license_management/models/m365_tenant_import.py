@@ -782,6 +782,10 @@ class M365TenantImportWizard(models.TransientModel):
             message = _("%(count)s tenant(s) and %(users)s user(s) added. Odoo provisions "
                         "them automatically: follow them in Provisioning.",
                         count=len(tenants), users=sum(len(row['users']) for row in rows))
+        elif self.tenant_type == 'new' and all(
+                t.creation_channel == 'ingram_portal' for t in tenants):
+            message = _("%s tenant(s) added. Select them and use Check, then open each one "
+                        "and use Create in Ingram Micro Portal.", len(tenants))
         elif self.tenant_type == 'new':
             message = _("%s tenant(s) added. Select them and use Check, then Create in "
                         "Microsoft 365.", len(tenants))

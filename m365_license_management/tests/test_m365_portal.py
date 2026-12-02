@@ -339,8 +339,11 @@ class TestM365Portal(M365PortalCase):
         self.assertTrue(todos)
         self.assertEqual(len(todos), len(set(todos.mapped('user_id'))))
         self.assertIn('requested on the portal by %s' % self.owner.name, todos[0].note)
-        # Created in the portal by an administrator: the request is done
-        tenant.sudo()._portal_created()
+        # Created in the portal by an administrator, who links the customer on which the
+        # End User ID is saved: the request is done
+        tenant.sudo().tenant_customer_id = self.env['customer.customer'].create(
+            {'name': 'Portal Adatum'})
+        tenant.sudo()._portal_created(end_user_id='0012345678')
         self.assertEqual(tenant.provision_state, 'queued')
         self.assertFalse(tenant.sudo().activity_ids.filtered(lambda a: a.summary == summary))
         self.assertEqual(tenant._portal_operations(), set())

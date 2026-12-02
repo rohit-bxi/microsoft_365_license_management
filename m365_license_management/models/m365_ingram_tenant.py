@@ -22,9 +22,13 @@ through the API for the existing tenant::
 * Check: the data of the tenant, the Customer Agreement recorded, the Tax ID where
   Microsoft requires it, the .onmicrosoft.com domain free; no call to Ingram Micro.
 * Created in Portal: the final .onmicrosoft.com domain and the End User ID shown by the
-  portal (saved on the customer, sent with the later orders) are recorded.
+  portal (required; saved on the customer, sent with the later orders) are recorded.
 * Created: as for the API channel, once the domain exists in Microsoft 365; Ingram
   Micro is its indirect provider.
+* Still not in Microsoft 365 24 hours after it was recorded as created in the portal (or
+  after Ingram Micro accepted the order of the API channel): the administrators get a
+  to-do, removed once the tenant is no longer Creating. A sandbox account of Ingram Micro
+  creates no real tenant: the tenant form and the messages say so.
 
 **API channel** (``creation_channel`` ingram), a tenant of type New::
 
@@ -79,6 +83,9 @@ DEFAULT_DATE_FORMAT = '%m-%d-%Y'  # agreement_date as Ingram Micro accepted it
 # Countries whose national phone numbers keep their leading 0
 KEEP_LEADING_ZERO = ('IT', 'SM', 'VA')
 CHECK_AFTER = timedelta(minutes=5)  # first look for the tenant after Ingram's answer
+# Still not in Microsoft 365 this long after it was created in the portal, or after Ingram
+# Micro accepted the order creating it: the administrators are told (to-do)
+CREATION_ALERT_AFTER = timedelta(hours=24)
 # Order statuses: the tenant is being created / Ingram Micro accepted the order
 OPEN_STATES = ('submitted', 'sending', 'sent', 'confirmed', 'delivered')
 ACCEPTED_STATES = ('sent', 'confirmed', 'delivered')
@@ -475,6 +482,16 @@ class M365TenantIngramCreation(models.Model):
     ingram_active_order_count = fields.Integer(
         compute='_compute_ingram_creation_order',
         help="License orders not cancelled nor rejected.")
+    portal_created_date = fields.Datetime(
+        string="Created in Portal On", readonly=True, copy=False,
+        help="When the tenant was recorded as created in the Ingram Micro portal.")
+    creation_alert_date = fields.Datetime(
+        readonly=True, copy=False,
+        help="When the administrators were told that the tenant does not exist in Microsoft "
+             "365 yet.")
+    ingram_sandbox = fields.Boolean(
+        compute='_compute_ingram_sandbox',
+        help="The Ingram Micro account is a sandbox: its orders create no real tenant.")
 
     @api.depends('ingram_order_ids.state', 'ingram_order_ids.create_tenant')
     def _compute_ingram_creation_order(self):
@@ -483,10 +500,23 @@ class M365TenantIngramCreation(models.Model):
             rec.ingram_active_order_count = len(rec.ingram_order_ids.filtered(
                 lambda o: o.state not in ('cancelled', 'rejected')))
 
+    @api.depends('creation_channel')
+    def _compute_ingram_sandbox(self):
+        account = self.env['m365.ingram.account'].sudo()._get_default()
+        sandbox = bool(account) and account._is_sandbox()
+        for rec in self:
+            rec.ingram_sandbox = sandbox
+
     def write(self, vals):
         res = super().write(vals)
         if vals.get('creation_channel') == 'ingram_portal':
             self._cancel_creation_orders()
+        if vals.get('provision_state') and vals['provision_state'] != 'queued':
+            # Created, failed or back to Ready: no longer waited for in Microsoft 365
+            for rec in self:
+                rec.sudo().activity_ids.filtered(
+                    lambda a, summary=rec._creation_alert_summary(): a.summary == summary
+                ).unlink()
         return res
 
     def _cancel_creation_orders(self):
@@ -721,14 +751,20 @@ class M365TenantIngramCreation(models.Model):
             if rec.provision_state != 'queued':
                 errors.append("%s: %s" % (rec.name, rec.provision_error or '-'))
         sent = todo.filtered(lambda t: t.provision_state == 'queued')
+        sandbox = sent.sudo().ingram_creation_order_id.account_id.filtered(
+            lambda a: a._is_sandbox())
         if sent:
             messages.append(_(
                 "%s tenant(s) ordered from Ingram Micro, which creates them. Odoo sees each "
                 "tenant once its domain exists in Microsoft 365 (checked every hour).",
                 len(sent)))
+        if sandbox:
+            messages.append(_("Ingram Micro account %s is a sandbox: its orders create no "
+                              "real Microsoft 365 tenant.", ", ".join(sandbox.mapped('name'))))
         if errors:
             messages.append(_("Not ordered: %s", "; ".join(errors)))
-        return self._notify(" ".join(messages), 'warning' if errors else 'success')
+        return self._notify(" ".join(messages),
+                            'warning' if errors or sandbox else 'success')
 
     def _ingram_start_creation(self, approve):
         """Order of the Subscriptions to Buy that creates the tenant, submitted; sent when
@@ -767,11 +803,12 @@ class M365TenantIngramCreation(models.Model):
             raise UserError(_("Check tenant %s first.", self.name))
         # e.g. the order of a tenant moved from the API channel before 19.0.1.11.1
         self._cancel_creation_orders()
+        customer = self.sudo().tenant_customer_id
         wizard = self.env['m365.tenant.portal.creation'].create({
             'tenant_id': self.id,
             'created_domain': (self.domain or '').split('.')[0],
-            'end_user_id': (self.sudo().tenant_customer_id.ingram_end_user_id or '').strip()
-            or False,
+            'customer_id': customer.id or False,
+            'end_user_id': (customer.ingram_end_user_id or '').strip() or False,
         })
         return {
             'type': 'ir.actions.act_window',
@@ -801,7 +838,9 @@ class M365TenantIngramCreation(models.Model):
 
         :param domain: the .onmicrosoft.com domain created, when not the one of Odoo
         :param end_user_id: the End User ID of the customer shown by the portal, saved on
-            the customer and sent with its orders
+            the customer and sent with its orders. Required (else the one already on the
+            customer): on UAT (Dec 2026) a tenant was recorded as created 36 seconds after
+            Check, without being created, and waited for ever.
         """
         self.ensure_one()
         sudo = self.sudo()
@@ -812,26 +851,31 @@ class M365TenantIngramCreation(models.Model):
         if len(domain.split('.')[0]) > DOMAIN_PREFIX_MAX:
             raise UserError(_("Ingram Micro accepts %s characters at most before "
                               ".onmicrosoft.com.", DOMAIN_PREFIX_MAX))
-        end_user_id = (end_user_id or '').strip()
         customer = sudo.tenant_customer_id
-        if end_user_id:
-            if not customer:
-                raise UserError(_("Link tenant %s to a tenant customer first: its End User "
-                                  "ID is saved on the customer.", self.name))
-            if len(end_user_id) > INGRAM_END_USER_ID_MAX:
-                raise UserError(_("Ingram Micro accepts an End User ID of %s characters at "
-                                  "most.", INGRAM_END_USER_ID_MAX))
+        if not customer:
+            raise UserError(_("Link tenant %s to a tenant customer first: its End User ID is "
+                              "saved on the customer.", self.name))
+        end_user_id = ((end_user_id or '').strip()
+                       or (customer.ingram_end_user_id or '').strip())
+        if not end_user_id:
+            raise UserError(_(
+                "Enter the Ingram Micro End User ID that the portal shows for the customer "
+                "once tenant %s is created there: Odoo records the tenant as created with "
+                "it, and its license orders need it.", self.name))
+        if len(end_user_id) > INGRAM_END_USER_ID_MAX:
+            raise UserError(_("Ingram Micro accepts an End User ID of %s characters at "
+                              "most.", INGRAM_END_USER_ID_MAX))
+        if customer.ingram_end_user_id != end_user_id:
             customer.ingram_end_user_id = end_user_id
         changed = domain != self.domain
         old = self.domain
         sudo.write({'domain': domain, 'provision_state': 'queued', 'provision_error': False,
-                    'queued_by': self.env.uid})
+                    'queued_by': self.env.uid, 'portal_created_date': fields.Datetime.now()})
         message = _("Created in the Ingram Micro portal by %(user)s, as %(domain)s.",
                     user=self.env.user.name, domain=domain)
         if changed:
             message += " " + _("(instead of %s)", old)
-        if end_user_id:
-            message += " " + _("Ingram Micro End User ID: %s.", end_user_id)
+        message += " " + _("Ingram Micro End User ID: %s.", end_user_id)
         sudo.message_post(body=message)
         self._log('provision_tenant', 'info', "%s: %s" % (self.name, message))
         # The request of the portal user is done
@@ -845,7 +889,7 @@ class M365TenantIngramCreation(models.Model):
         self._check_admin()
         for rec in self.filtered(lambda t: t.creation_channel == 'ingram_portal'
                                  and t.provision_state == 'queued'):
-            rec.sudo().write({'provision_state': 'ready'})
+            rec.sudo().write({'provision_state': 'ready', 'portal_created_date': False})
             rec.message_post(body=_("Back to Ready by %s: not created in the Ingram Micro "
                                     "portal yet.", self.env.user.name))
         return True
@@ -882,8 +926,51 @@ class M365TenantIngramCreation(models.Model):
             tenant_guid = rec._lookup_tenant_id(rec.domain)
             if tenant_guid and rec._ingram_creation_done(tenant_guid, order):
                 created |= rec
+            elif tenant_guid is False:  # not None: Microsoft 365 gave no answer
+                rec._creation_overdue_alert(order)
             rec._commit()
         return created
+
+    def _creation_alert_summary(self):
+        return _("%s not found in Microsoft 365", self.name)
+
+    def _creation_overdue_alert(self, order):
+        """Tell the administrators, once per wait, that the tenant still does not exist in
+        Microsoft 365 CREATION_ALERT_AFTER after it was recorded as created in the Ingram
+        Micro portal, or after Ingram Micro accepted the order creating it (UAT, Dec 2026:
+        a tenant recorded as created in the portal, but not created, stayed Creating and
+        nobody was told). :return: True when told now"""
+        self.ensure_one()
+        portal = self.creation_channel == 'ingram_portal'
+        since = (self.portal_created_date if portal
+                 else order.sent_date or order.confirmed_date)
+        now = fields.Datetime.now()
+        if (not since or now - since < CREATION_ALERT_AFTER
+                or (self.creation_alert_date and self.creation_alert_date >= since)):
+            return False
+        hours = int((now - since).total_seconds() // 3600)
+        if portal:
+            message = _(
+                "%(domain)s does not exist in Microsoft 365 %(hours)s hours after %(name)s "
+                "was recorded as created in the Ingram Micro portal. Check in the portal that "
+                "the tenant was created, with this .onmicrosoft.com name. If it was not, press "
+                "Back to Ready.", domain=self.domain, hours=hours, name=self.name)
+        else:
+            message = _(
+                "%(domain)s does not exist in Microsoft 365 %(hours)s hours after Ingram Micro "
+                "accepted order %(order)s (confirmation %(number)s), which creates %(name)s: "
+                "ask Ingram Micro about the order.", domain=self.domain, hours=hours,
+                order=order.name, number=order.confirmation_number or '-', name=self.name)
+            if order.account_id._is_sandbox():
+                message += " " + _("Ingram Micro account %s is a sandbox: its orders create "
+                                   "no real Microsoft 365 tenant.", order.account_id.name)
+        sudo = self.sudo()
+        sudo.creation_alert_date = now
+        sudo.message_post(body=message)
+        self._log('provision_tenant', 'failed', "%s: %s" % (self.name, message),
+                  user=sudo.queued_by or None)
+        self._schedule_prov_activity(self._creation_alert_summary(), message)
+        return True
 
     def _ingram_creation_done(self, tenant_guid, order):
         self.ensure_one()
