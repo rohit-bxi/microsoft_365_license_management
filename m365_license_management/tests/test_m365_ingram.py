@@ -611,6 +611,51 @@ class TestM365Ingram(IngramCommon):
         self.assertEqual(order._refusal_hint('HTTP 400: Invalid part number.'),
                          'HTTP 400: Invalid part number.')
 
+    def test_end_user_id_refused_not_resent(self):
+        """An End User ID refused by Ingram Micro (UAT, Dec 2026: a production ID sent to
+        the sandbox, retried 60+ times): Retry does not send the order again with it; a
+        new ID is sent; Send Anyway sends the refused one."""
+        refused = M365IngramError(
+            'HTTP 400: Invalid Request Object (endUserInfo (value: Please provide valid '
+            'end-user information. We are unable to fetch,create and update the end '
+            'user.)) Trace ID: 7d97.', 400)
+        customer = self.tenant.tenant_customer_id
+        customer.ingram_end_user_id = '1300324275'
+        order = self._submitted()
+        with patch(IM_PATH, side_effect=FakeIngram({('POST', ORDERS): refused})):
+            order.with_user(self.admin).action_approve()
+        self.assertEqual(order.state, 'failed')
+        self.assertEqual(order.refused_end_user_id, '1300324275')
+        self.assertTrue(order.end_user_refused)
+        # Same ID: not sent, the user is told why
+        fake = FakeIngram({('POST', ORDERS): {'confirmationNumber': 'C-NO'}})
+        with patch(IM_PATH, side_effect=fake):
+            action = order.with_user(self.admin).action_retry()
+        self.assertFalse(fake.bodies('POST', ORDERS))
+        self.assertEqual(order.state, 'failed')
+        self.assertEqual(action['params']['type'], 'warning')
+        self.assertIn('already refused Ingram Micro End User ID 1300324275',
+                      action['params']['message'])
+        # Refused again with the new ID: that one is remembered
+        customer.ingram_end_user_id = '0099999999'
+        self.assertFalse(order.end_user_refused)
+        fake = FakeIngram({('POST', ORDERS): refused})
+        with patch(IM_PATH, side_effect=fake):
+            self.assertTrue(order.with_user(self.admin).action_retry())
+        self.assertEqual(fake.bodies('POST', ORDERS)[0]['endUserInfo']['endUserId'],
+                         '0099999999')
+        self.assertEqual(order.refused_end_user_id, '0099999999')
+        # Send Anyway: sent with the refused ID
+        fake = FakeIngram({('POST', ORDERS): {'confirmationNumber': 'C-OK'}})
+        with patch(IM_PATH, side_effect=fake):
+            order.with_user(self.admin).action_send_anyway()
+        self.assertEqual(fake.bodies('POST', ORDERS)[0]['endUserInfo']['endUserId'],
+                         '0099999999')
+        self.assertEqual(order.state, 'sent')
+        self.assertFalse(order.end_user_refused)
+        # Another refusal: no ID to remember
+        self.assertFalse(order._is_end_user_refusal('HTTP 400: Invalid part number.'))
+
     def test_end_user_incomplete(self):
         """An end user without address, country, email nor phone (UAT, Dec 2026: customer
         BXI TECH, refused 4 times by Ingram Micro): the order is not sent, the missing

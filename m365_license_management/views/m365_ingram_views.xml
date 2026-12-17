@@ -319,7 +319,10 @@
                     <button name="action_reject" type="object" string="Reject"
                             invisible="state != 'submitted' or not is_admin"/>
                     <button name="action_retry" type="object" string="Retry" class="btn-primary"
-                            invisible="state not in ('failed', 'sending') or not is_admin"/>
+                            invisible="state not in ('failed', 'sending') or not is_admin or end_user_refused"/>
+                    <button name="action_send_anyway" type="object" string="Send Anyway"
+                            invisible="not end_user_refused or not is_admin"
+                            confirm="Ingram Micro already refused this End User ID. Send the order again with it only if Ingram Micro confirmed that it is valid now. Send it?"/>
                     <button name="action_cancel_at_ingram" type="object"
                             string="Cancel at Ingram Micro"
                             invisible="state not in ('sent', 'confirmed') or not is_admin"
@@ -344,6 +347,14 @@
                     <div class="oe_title"><h1><field name="name"/></h1></div>
                     <div class="alert alert-danger" role="alert" invisible="not error_message">
                         <field name="error_message" nolabel="1" class="d-inline"/>
+                    </div>
+                    <field name="end_user_refused" invisible="1"/>
+                    <div class="alert alert-warning" role="alert" invisible="not end_user_refused">
+                        Ingram Micro refused the End User ID <b><field name="refused_end_user_id" class="d-inline"/></b>
+                        of the customer, so the order is not sent again with it. Enter on the customer
+                        (Sales &amp; Purchase tab) the End User ID that Ingram Micro gives for this Ingram
+                        Micro account, then <b>Retry</b>. A sandbox account does not know the End User IDs
+                        shown in the production Xvantage portal.
                     </div>
                     <div class="alert alert-warning" role="alert"
                          invisible="state != 'failed' or not send_attempted">

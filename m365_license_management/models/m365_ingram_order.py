@@ -140,6 +140,14 @@ class M365IngramOrder(models.Model):
     invoice_ids = fields.One2many('m365.ingram.invoice', 'order_id', string="Invoices")
     invoice_count = fields.Integer(compute='_compute_invoice_count')
     error_message = fields.Text(string="Error", readonly=True, copy=False)
+    refused_end_user_id = fields.Char(
+        string="Refused End User ID", readonly=True, copy=False,
+        help="Ingram Micro End User ID that Ingram Micro refused with this order (unable "
+             "to fetch or create the end user). Retry does not send the order again with "
+             "the same ID (UAT, Dec 2026: the same refusal 60+ times).")
+    end_user_refused = fields.Boolean(
+        compute='_compute_end_user_refused',
+        help="The customer still has the End User ID that Ingram Micro refused.")
     currency_id = fields.Many2one('res.currency', compute='_compute_amount', store=True)
     amount_total = fields.Float(string="Total", compute='_compute_amount', store=True,
                                 digits=(16, 2))
@@ -320,18 +328,61 @@ class M365IngramOrder(models.Model):
                                reason=rec.reject_reason or ''))
         return True
 
+    @api.depends('state', 'refused_end_user_id',
+                 'tenant_id.tenant_customer_id.ingram_end_user_id',
+                 'tenant_id.tenant_customer_id.parent_id.ingram_end_user_id')
+    def _compute_end_user_refused(self):
+        for rec in self:
+            rec.end_user_refused = bool(rec.refused_end_user_id) and \
+                rec.state == 'failed' and rec._end_user_id() == rec.refused_end_user_id
+
+    def _end_user_refused_message(self):
+        self.ensure_one()
+        return _(
+            "%(order)s not sent again: Ingram Micro already refused Ingram Micro End User ID "
+            "%(id)s of customer %(customer)s, and would refuse it again. Enter on the "
+            "customer the End User ID that Ingram Micro gives for this Ingram Micro account "
+            "(a sandbox account does not know the IDs of the production portal), then "
+            "Retry. If Ingram Micro confirms that this ID is valid now, press Send Anyway.",
+            order=self.name, id=self.refused_end_user_id,
+            customer=self._end_user_id_customer().name or '-')
+
     def action_retry(self):
         """Send again a failed order, or one whose sending was cut (no answer recorded).
-        An order that may exist at Ingram Micro is looked for first."""
+        An order that may exist at Ingram Micro is looked for first. Not sent again with
+        an End User ID that Ingram Micro refused (context ``m365_send_refused_end_user``
+        to send it anyway)."""
         self._check_admin()
         now = fields.Datetime.now()
+        force = self.env.context.get('m365_send_refused_end_user')
+        blocked = self.browse()
         for rec in self.filtered(lambda o: o.state in ('failed', 'sending')):
             if rec.state == 'sending' and rec.attempt_date and \
                     rec.attempt_date > now - SENDING_STALE:
                 raise UserError(_("%s is being sent: wait a few minutes.", rec.name))
+            if rec.end_user_refused and not force:
+                blocked |= rec
+                continue
             rec._validate()
             rec._send()
-        return True
+        if not blocked:
+            return True
+        return {
+            'type': 'ir.actions.client',
+            'tag': 'display_notification',
+            'params': {
+                'title': _("Not sent to Ingram Micro"),
+                'message': "\n".join(blocked.mapped(lambda o: o._end_user_refused_message())),
+                'type': 'warning',
+                'sticky': True,
+                'next': {'type': 'ir.actions.client', 'tag': 'soft_reload'},
+            },
+        }
+
+    def action_send_anyway(self):
+        """Send again with the End User ID that Ingram Micro refused (Ingram Micro says it
+        is valid now)."""
+        return self.with_context(m365_send_refused_end_user=True).action_retry()
 
     def action_cancel(self):
         for rec in self:
@@ -618,9 +669,14 @@ class M365IngramOrder(models.Model):
             body['lines'].append(vals)
         return body
 
+    @staticmethod
+    def _is_end_user_refusal(message):
+        """Ingram Micro could not find nor create the end user of the order."""
+        return 'endUserInfo' in message and 'end user' in message.lower()
+
     def _refusal_hint(self, message):
         """The refusal of Ingram Micro, with what to do when it is known."""
-        if 'endUserInfo' not in message or 'end user' not in message.lower():
+        if not self._is_end_user_refusal(message):
             return message
         customer = self.tenant_id.tenant_customer_id
         if not customer:
@@ -710,7 +766,13 @@ class M365IngramOrder(models.Model):
             sent = (not isinstance(exc, M365IngramAuthError)
                     and bool(exc.status and exc.status >= 500))
             message = self._refusal_hint(str(exc))
-            self._save_result(lambda: self._mark_failed(message, send_attempted=sent))
+            if self._is_end_user_refusal(str(exc)):
+                # Not sent again with this ID (cf. action_retry)
+                sent_id = (body.get('endUserInfo') or {}).get('endUserId') or False
+                self._save_result(lambda: self._mark_failed(
+                    message, send_attempted=sent, refused_end_user_id=sent_id))
+            else:
+                self._save_result(lambda: self._mark_failed(message, send_attempted=sent))
             return False
         self._save_result(lambda: self._mark_sent(data))
         return True
